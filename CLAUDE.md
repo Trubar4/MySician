@@ -10091,3 +10091,134 @@ hand.** That is the sanctioned route and the one their refusal itself names ("th
 so it is written down as unconfirmed rather than as a feature. Their "original audio" is streamed inside their player and is not
 a file, so **the recording still comes from the player's own collection** -- which is what `Shift+U` is for, and `Shift+U`
 already runs the sync by itself. No fetcher, no second service, nothing that goes round the 403.
+
+## Every Score For The Listening Was Made Of The Listening
+
+*"Ich weiss nicht, wie du misst, ob Listening funktioniert, aber ich gehe davon aus, du misst es auf die gleiche Art, wie du die Syncpunkte
+erzeugst. Wenn es das gleiche Werkzeug ist, dann kann keine neue Erkenntnis herauskommen. Ich habe praktisch keinen Song, bei dem dein
+Listening zufriedenstellend funktioniert, egal was deine eigene Messung sagt."*
+
+**He is right, and precisely where.** Every held-out score in this file is independent of the FIT -- fitted on half the windows, read on the
+other half -- and **not independent of the PRINCIPLE**: the truth is the consensus of the same chroma-correlation windows. A systematic
+failure of chroma matching is invisible to it, and this file already records one instance of exactly that critique (a loose truth tolerance
+flattering the listening by **a factor of three**). It was caught once and then not generalised.
+
+**So the player's sentence outranks the number**, and the ML rule is lifted for the sync path -- *"Wenn wir damit einen besseren Sync
+erreichen, ist das ok fuer mich"*. The real-time detector is untouched: that rule is about the audio callback on low-end hardware, which is a
+different argument.
+
+**And the question was aimed at the wrong problem.** Note transcription is not needed -- the notes are in the GP. This is
+**audio-to-score alignment**, and the reason Songsterr's bar map won is not accuracy: it is **one point per bar, counted in order**, which
+cannot land on the wrong repeat. A windowed search can do nothing else.
+
+### Downbeat tracking, validated against an outside source
+
+`madmom-infer` (BSD-2, numpy+scipy, no deep framework) tracks beats and downbeats on the recording. Downbeats ARE bar lines, so what comes
+out has the shape of Songsterr's map -- computed locally, offline. Measured against **Songsterr's own 149-point map** for Born To Be My Baby,
+the one song in `songs/` that has a tab, a recording AND a cached map, with the constant and the rate fitted out (his MP3 and that YouTube
+video are different masters, so both differ legitimately):
+
+| | rate | median | p90 | worst |
+|---|---|---|---|---|
+| **local downbeats vs Songsterr's map** | -0.14 % | **12.5 ms** | **42.1 ms** | **102.9 ms** |
+| local downbeats vs the tab's bar grid | -1.11 % | 10.6 | 123.0 | 351.9 |
+| Songsterr's points vs the tab's bar grid | -0.98 % | 18.8 | 183.6 | 366.2 |
+
+Outside truth, different party, different method, different signal path. And the **-1.11 %** reproduces the independently measured "the
+recording runs about 1.2 % slower throughout" for this very song, from a chapter written weeks earlier.
+
+**The footprint is 3.2 MB** -- eight BLSTMs, downloaded once at runtime, cached. **The weights are CC BY-NC-SA 4.0, NON-COMMERCIAL ONLY**,
+which is fine for one player's own practice and is a blocker for a distributed EXE. `Beat This!` is MIT *including* its weights and measures
+better on community evals (downbeat F ~0.87-0.95 against madmom's ~0.75-0.80) at **80 MB and PyTorch**. The light option carries the licence
+problem and the heavy one does not, which is the opposite of what anyone would guess.
+
+### The tab has to tell it what it already knows
+
+Blind, the tracker went to **double tempo on What's Up** -- 136 downbeats for 80 bars of a 65 BPM tab -- and had to discover that Kid Rock is
+**3/4**. Every tab here carries one time signature and (nearly) one tempo, so neither has to be searched for:
+
+| | blind | **told by the tab** | tab bars | DBN time |
+|---|---|---|---|---|
+| What's Up | 136 (double) | **68** | 80, of which 10 empty | 29.1 → 29.1 s |
+| Born To Be My Baby | 150 | 150 | 149 | 49 → **8.4 s** |
+| I'd Die For You | 147 | 147 | 147 | 73 → **7.9 s** |
+| Godsmack | 132 | 130 | 138 | → 16.1 s |
+| Kid Rock | 193 | 193 | 194 (3/4) | 84 → **8.9 s** |
+| **Thunder** | **101** | **90** | **91** | → 23.9 s |
+
+Thunder was the odd one out of three methods and stopped being it. The RNN is ~35 s a song and the DBN 8-29 s, against 49-84 s unconstrained
+-- so the band is accuracy AND speed.
+
+### Two of my own measurements were wrong, and both were caught by a control
+
+- **MrMsDTW was nearly rejected twice on a parameter of mine.** Its `win_len_smooth` is in FRAMES and its defaults assume 50 fps features;
+  ours run at 21.53, so the default 201/101/21 is 9.3/4.7/1.0 s -- far coarser than intended. On Born To Be My Baby: **defaults 220.7 ms
+  median, scaled 77.0, finest level only 19.5** (p90 49.3, worst 164.8), against the listening's 18.7/108.0/290.5. **Equal, with a better
+  tail, in 5 s a song** -- and this file had already written DTW off once on Dry County, which may have been the same mistake.
+- **The scorer printed 35-SECOND residuals for What's Up** instead of saying its own reference was broken (the double-tempo track). A
+  reference has to be checked before anything is scored against it -- the eleventh instance in this project of an instrument measuring itself,
+  and the third in one session.
+
+### The snap: coarse labels, precise times
+
+Pairing bar `i` with downbeat `i+k` breaks the moment the counts differ -- one missing bar shifts everything after it, which is what made
+Thunder and Godsmack read as tracker failures when they were harness failures. So the labelling is not done by index: a **coarse** map (the
+listening, or the DTW) says roughly where tab bar `i` lands, and the **nearest downbeat** to that is the answer, refused past half a bar
+(beyond that the nearest downbeat is the wrong bar, and snapping turns a near miss into a whole bar out).
+
+**The property that makes it worth having: the answer stops depending on which coarse method found it.** Two completely different coarse maps,
+snapped to the same downbeats:
+
+| `dtw+snap` vs `listen+snap` | median | p90 | worst |
+|---|---|---|---|
+| I'd Die For You | **0.0** | **0.0** | **0.0 ms** |
+| Born To Be My Baby | **0.0** | **0.0** | 92.9 |
+| Thunder | **0.0** | **0.0** | 70.1 |
+| Kid Rock | **0.0** | **0.0** | 1710 |
+| What's Up | 0.0 | 3449 | 26873 |
+| **Godsmack** | **7090** | 11503 | 13280 |
+
+Bit-identical on four of six. The worst columns are single bars labelled differently (Kid Rock's 1710 ms is one 1.61 s bar).
+
+### Where they disagree, the recording's LENGTH is the referee
+
+Neither method uses it, so it is evidence from outside both. On Godsmack:
+
+| | bar 0 lands at | rate |
+|---|---|---|
+| DTW | +0.00 s | **-3.15 %** |
+| the listening | **+10.02 s** | **-9.19 %** |
+
+298.3 s of written music against a 290.8 s recording wants about **-2.5 %**. DTW is near it; the listening is not -- and +10.02 s at bar 0 is
+exactly the staircase this file already recorded for Godsmack (19 points walking -10.2 s to +17.9 s, fitting a line at -12 %). **So two
+independent methods convict the listening on that song, which is the evidence from outside the chroma machinery that no score here had ever
+been.** DTW's own `+0.00 s` is NOT evidence: a DTW path has to start at frame 0. Only the rate is.
+
+**On What's Up both coarse maps are wrong** -- both put the end of the music at 210.7 s in a 253.9 s recording where it belongs near 250 --
+while the 68 tracked downbeats match the ~70 bars that carry music. The precision is there and the labelling is not.
+
+### The labelling is translation-degenerate, and that is structural
+
+Index pairing cannot settle itself: a whole-bar shift is absorbed by the constant, so on a near-constant-tempo song every `k` fits equally
+well. Swept over `k = -6..+6`, the best fit lands on the SEARCH EDGE on all six songs -- the same degeneracy that first made the
+Songsterr-versus-downbeat comparison read 80 ms at every shift. **A per-bar map of a constant-tempo song is translation-degenerate; only the
+musical content, or a person, can say which bar is which.** Which is precisely why Songsterr's own maps work: they are made beside the
+transcription, so the labelling is known rather than inferred.
+
+What the line fit DOES measure is the recording's own tempo movement, which is the thing a map exists to carry: Born To Be My Baby 9 ms,
+Thunder 17, What's Up 81, Godsmack 165, Kid Rock 223 ms.
+
+### What this buys, and what is not built
+
+**Precision from the downbeats, labelling from ONE anchor.** The labelling needs exactly one number -- which downbeat is tab bar 1 -- and
+there are two honest ways to get it: the coarse map where two different coarse maps agree about it (four of six songs here, automatic), or one
+press of `Shift+S` where they do not. That is a far better deal than nudging and pinning points across a whole song.
+
+**The integration is small and nothing new has to be invented downstream.** `align_to_bar_times(timeline, audio_path, candidates)` already
+takes lists of bar times, already fits the one constant, already drops spikes, already refines with `residual_curve`, and `SyncMap` already
+grants a made map the wider `MADE_MIN_RATE`/`MADE_MAX_RATE`. A tracked downbeat map is one more candidate. What is new is one `SYNC_SOURCES`
+entry and one producer.
+
+Nothing of this is in the app yet. The open decision is the licence and the weight: 3.2 MB non-commercial weights with numpy+scipy, or 80 MB
+MIT weights with PyTorch -- and whether the labelling is taken automatically on the two-coarse-map consensus or always asked of the player
+once.
