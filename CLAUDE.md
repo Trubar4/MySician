@@ -10067,3 +10067,27 @@ than staying as a second way to the tuner -- two letters for one action is two f
   written after `o` in the middle of a name opened the settings screen.
 - The footer names each one once, and the test asserts that `U: tuner` is no longer in it: a key the panel still advertises and the
   app no longer answers is the fault this project holds `K` and its HUD line to.
+
+### And A Status Code Is Not A Sentence
+
+*"Ja, den Satz sagen lassen statt der Nummer."* `No bar map: Songsterr answered 403 for https://...` is a number and a URL on a
+screen read by somebody who is not a developer, and the one action it invites is pressing the key again -- which is the one thing
+that cannot help, and the one thing Songsterr's own reply asks nobody to do.
+
+`songsterr.status_reason` is that sentence: *"Songsterr does not allow this app to fetch any more -- their tabs are licensed, so
+open the song at songsterr.com or in their own app."*
+
+- **One implementation, because the SEARCH turns the same status into words too.** `downloader._reason` read it off `exc.code`
+  itself (`Songsterr answered HTTP 403`), so the tab, the bar map and the search each had their own wording for one state --
+  and the fix would have reached one of the three. The test asserts the two agree rather than asserting either sentence.
+- **A code nobody wrote a sentence for still names itself**, so a 500 is not reported as an access policy. The old test asserted
+  the literal `HTTP 503`; it asserts the PROPERTY now -- the status appears, and it is not reported as a socket fault.
+- **It is asserted that the sentence does not say "again".** That is the wording this replaces, in behaviour rather than in
+  phrasing: a bare status sends the player to retry, and retrying is what their reply explicitly asks nobody to do.
+
+**And the research he asked for, so it is not repeated: Songsterr Plus exports Guitar Pro and MIDI from their own site, by
+hand.** That is the sanctioned route and the one their refusal itself names ("they can open the song at songsterr.com"). Their
+`plus` page lists Guitar Pro and MIDI; one variant of that page also lists MP3 and WAV, which a second search could not confirm,
+so it is written down as unconfirmed rather than as a feature. Their "original audio" is streamed inside their player and is not
+a file, so **the recording still comes from the player's own collection** -- which is what `Shift+U` is for, and `Shift+U`
+already runs the sync by itself. No fetcher, no second service, nothing that goes round the 403.

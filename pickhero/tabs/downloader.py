@@ -156,7 +156,11 @@ def _reason(exc: BaseException) -> str:
     # of its own, so testing in the other order reports a 404 as a socket
     # problem.
     if isinstance(exc, urllib.error.HTTPError):
-        return f"Songsterr answered HTTP {exc.code}"
+        # The same sentence the bar map and the tab give for the same
+        # status. Imported here rather than at the top, the way every other
+        # cross-module reader in this file does it.
+        from pickhero.tabs.songsterr import status_reason
+        return status_reason(exc.code)
     inner = getattr(exc, "reason", None)
     if isinstance(exc, ssl.SSLCertVerificationError) or isinstance(
             inner, ssl.SSLCertVerificationError):

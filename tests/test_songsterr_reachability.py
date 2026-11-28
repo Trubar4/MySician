@@ -61,7 +61,11 @@ class TestTheReasonIsReported:
         monkeypatch.setattr(downloader, "_urlopen",
                             lambda url, timeout=10: (_ for _ in ()).throw(exc))
         downloader._fetch_json("https://x/y")
-        assert "HTTP 503" in downloader.last_error
+        # The status, not a socket name. The WORDING moved to
+        # `songsterr.status_reason`, so what is asserted is the property:
+        # a code nobody wrote a sentence for still names itself.
+        assert "503" in downloader.last_error
+        assert "URLError" not in downloader.last_error
 
     def test_a_reply_that_is_not_json_is_its_own_problem(self, monkeypatch):
         monkeypatch.setattr(downloader, "_urlopen",
@@ -295,3 +299,73 @@ print("ok")
         from pickhero import tabs
         for name in tabs.__all__:
             assert getattr(tabs, name) is not None
+
+
+class TestAStatusCodeSaysWhatItMeans:
+    """`403` is a number, and the screen it reaches is read by somebody who
+    is not a developer -- so it sent the player to press the key again,
+    which is the one thing that cannot help. Songsterr's own reply says it
+    in words; the app says the same thing and names the route that is left.
+    """
+
+    def test_a_403_names_the_reason_and_not_the_number_alone(self):
+        from pickhero.tabs.songsterr import status_reason
+
+        said = status_reason(403)
+        assert "songsterr.com" in said
+        assert "licensed" in said
+        # The number alone is what was there before.
+        assert said != "Songsterr answered 403"
+
+    def test_it_does_not_tell_the_player_to_try_again(self):
+        """Retrying is what their reply asks nobody to do, and it is the
+        one action a bare status code invites."""
+        from pickhero.tabs.songsterr import status_reason
+
+        said = status_reason(403).lower()
+        for word in ("again", "retry", "once more"):
+            assert word not in said, word
+
+    def test_a_404_is_a_different_sentence(self):
+        from pickhero.tabs.songsterr import status_reason
+
+        assert status_reason(404) != status_reason(403)
+        assert "404" in status_reason(404)
+
+    def test_a_status_nobody_wrote_a_sentence_for_still_says_the_number(self):
+        from pickhero.tabs.songsterr import status_reason
+
+        assert "500" in status_reason(500)
+
+    def test_the_bar_map_path_says_it(self):
+        """`_get` raises NotFound, and `grab_song` prints that straight on
+        the download screen."""
+        import urllib.error
+        from pickhero.tabs import songsterr
+
+        def refuse(*a, **k):
+            raise urllib.error.HTTPError(
+                "https://www.songsterr.com/api/meta/1", 403, "Forbidden",
+                {}, None)
+
+        real = songsterr.urllib.request.urlopen
+        songsterr.urllib.request.urlopen = refuse
+        try:
+            try:
+                songsterr.fetch_meta(1)
+            except songsterr.NotFound as exc:
+                assert "songsterr.com" in str(exc)
+            else:
+                raise AssertionError("fetch_meta did not refuse")
+        finally:
+            songsterr.urllib.request.urlopen = real
+
+    def test_and_the_SEARCH_says_the_same_sentence(self):
+        """Two copies of this is how one of them comes to send the player
+        somewhere else -- `_reason` reads the one implementation."""
+        import urllib.error
+        from pickhero.tabs import downloader, songsterr
+
+        exc = urllib.error.HTTPError(
+            "https://www.songsterr.com/api/songs", 403, "Forbidden", {}, None)
+        assert downloader._reason(exc) == songsterr.status_reason(403)

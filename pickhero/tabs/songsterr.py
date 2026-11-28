@@ -65,6 +65,31 @@ def song_id_of(text: str) -> int | None:
     return int(bare.group(1)) if bare else None
 
 
+def status_reason(code: int) -> str:
+    """What a status CODE means, in words a player can act on.
+
+    "Songsterr answered 403" is a number on a screen read by somebody who
+    is not a developer, and it sends them to press the key again -- which
+    is the one thing that cannot help. Songsterr's own body says it in
+    words ("Access declined by Songsterr's access policy ... Songsterr's
+    tabs are licensed content ... please stop this task and do not retry"),
+    so the app says the same thing and names the route that is left.
+
+    One implementation, because `downloader._reason` turns the same status
+    into the same sentence for the SEARCH -- and two copies is how one of
+    them comes to send the player somewhere else.
+    """
+    if code == 403:
+        return ("Songsterr does not allow this app to fetch any more -- "
+                "their tabs are licensed, so open the song at "
+                "songsterr.com or in their own app")
+    if code == 404:
+        return "Songsterr has nothing at that address (404)"
+    if code == 429:
+        return "Songsterr is asking this app to wait (429) -- try later"
+    return f"Songsterr answered {code}"
+
+
 def _get(url: str) -> object:
     request = urllib.request.Request(
         url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
@@ -72,7 +97,7 @@ def _get(url: str) -> object:
         with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raise NotFound(f"Songsterr answered {exc.code} for {url}") from exc
+        raise NotFound(status_reason(exc.code)) from exc
     except Exception as exc:                       # network, DNS, bad JSON
         raise NotFound(f"{type(exc).__name__}: {exc}") from exc
 
