@@ -10222,3 +10222,87 @@ entry and one producer.
 Nothing of this is in the app yet. The open decision is the licence and the weight: 3.2 MB non-commercial weights with numpy+scipy, or 80 MB
 MIT weights with PyTorch -- and whether the labelling is taken automatically on the two-coarse-map consensus or always asked of the player
 once.
+
+### The Tracker Itself, And Four Faults In Its Own Progress Bar
+
+`pickhero/audio/downbeats.py` tracks the recording's bar times with madmom's downbeat BLSTM ensemble, constrained by the tab. The
+measurement that justifies it is the chapter above (12.5 ms median against Songsterr's own map); what is here is the part that had to be
+built rather than measured, and the four things that were wrong first.
+
+**It does not use `RNNDownBeatProcessor`.** That welds the eight networks into one opaque call, and thirty opaque seconds is the whole reason
+this module exists -- *"ich habe mehrere Male mehr als 5 min gewartet und es war immer bei 51 %"* is a chapter in this file already. The
+networks are loaded individually (`NeuralNetworkEnsemble.load` is a list comprehension over `NeuralNetwork.load`, so they are addressable),
+which turns the long stage into **eight real steps** and gives the only place a cancelled run can be noticed -- the DBN below is one call
+that cannot be interrupted.
+
+**The sample rate is not negotiable and claiming it is not enough.** `SignalProcessor` fed a plain array RECORDS the rate it is handed and
+does not resample, so 48 kHz samples labelled 44100 are framed at the wrong time scale and **every bar time comes back 8.8 % wrong, in
+silence** -- the one way this module could fail while looking like it worked. A Windows or CoreAudio device at its own rate decodes to
+exactly that, so it is the normal path on the player's machines. The resample is the app's own windowed sinc, and a test pins the pitch
+through it.
+
+**The DBN's cost is the tempo BAND's, not the recording's length, and a flat rate was out by a factor of five.** Fitted at 0.024 s per second
+of audio on two fast songs, it then took 29 s where 6 were forecast on a 65 BPM one: the Viterbi runs over a state space whose size is the
+square of the beat period, so a slow band is a vast state space. Measured over six combinations spanning 4x the states and 2.7x the frames,
+the cost is `frames x states x 4.9e-8` to within **4 %**:
+
+| frames | beats | band | states | measured | s/unit |
+|---|---|---|---|---|---|
+| 27700 | 4 | 98-163 | 4900 | 6.86 s | 5.05e-8 |
+| 32110 | 3 | 84-140 | 4959 | 7.45 s | 4.68e-8 |
+| 25390 | 4 | **49-81** | **19208** | **23.46 s** | 4.81e-8 |
+| 25390 | 4 | 74-122 | 8580 | 11.06 s | 5.08e-8 |
+| 12000 | 4 | 49-81 | 19208 | 11.31 s | 4.91e-8 |
+| 27700 | 4 | 60-100 | 13120 | 17.28 s | 4.75e-8 |
+
+`dbn_states` is the closed form (`beats_per_bar x sum(min_int..max_int)`), which reproduces all six counts **exactly** and is asserted against
+the state space madmom really builds -- the forecast rests on it, so it is checked against the source rather than against itself. Building the
+state space is 0.02 s, so all of it is the inference.
+
+**And the spans are each run's own, because of that.** A fixed table put the DBN in the last 16 % of the bar, which is right at 130 BPM and
+wrong at 65, where it is nearly half the wait -- so the bar stood still at 84 % for 23 seconds. Measured, the DBN is **17 % of one song's bar
+and 47 % of another's**, and the whole forecast lands within **9 %** of the real run on all three:
+
+| | forecast | real | DBN's share |
+|---|---|---|---|
+| Born To Be My Baby, 277 s, 98-163 | 41.2 s | 39.4 s | 17 % |
+| Kid Rock, 321 s, 82-140 | 48.5 s | 44.6 s | 18 % |
+| What's Up, 254 s, 49-93 | 59.0 s | **60.2 s** | **47 %** |
+
+**Two more faults in the countdown, both measured rather than reasoned.** *One clock for the whole run*: the first version built a second
+progress object once the length was known, which restarted the clock, so the decode's 1.3 s was invisible to it and the bar reported **7.9 s
+left with forty to go**. The length arrives late and is LEARNED. *Only the compute stages may calibrate*: the second version let any finished
+stage set the scale, and a decode that ran in 0.8 s against a 1.6 s forecast was extrapolated onto the eight networks, promising **21 s of a
+45 s run**. Reading a file and running a BLSTM are not the same machine; the decode is charged as a known cost and taken out of both sides of
+the ratio. At the last network the countdown now reads **28.4 s** where the DBN really takes 28.5.
+
+**The tempo band is 0.25 and was NOT narrowed, which the sweep is what settles.** A narrower band is cheaper in the square, so it was worth
+asking. Over all six songs, with the activations computed once and only the band moved:
+
+| band | identical bar times | What's Up | DBN on What's Up |
+|---|---|---|---|
+| 0.25 | -- | -- | 28.2 s |
+| 0.18 | 5 of 6 | one bar **170 ms** out | 19.8 s |
+| 0.12 | 5 of 6 | one bar **720 ms** out | 14.0 s |
+| 0.08 | 4 of 6 | **a different bar count** | 11.5 s |
+
+**Bit-identical on five of six songs at 0.12**, which is a real finding and still not worth taking: the song it moves is moved by 720 ms,
+which is seven times `AUDIBLE_MS`, to save 14 % of one run. 0.18 costs 170 ms for 30 % of the DBN and is there if the wait ever becomes the
+complaint. The player asked for a countdown, not for speed.
+
+**The band is widened to reach the tempo the recording's LENGTH implies**, because a tab written at the wrong tempo is the fault a band has to
+survive and the length is the one piece of evidence about it that needs no measurement. And it may never reach **twice its own floor**
+(`OCTAVE_GUARD`): double tempo is the measured failure of this tracker -- blind, What's Up came back at 136 downbeats for 80 bars -- and a band
+spanning an octave lets the DBN choose either.
+
+**The cache is keyed on the recording's SIZE, not its modification time**, and lives beside the tab as `<stem>.downbeats.json`. Same folder,
+same stem, built the way `songsterr.cache_path` builds the bar map's -- so copying the songs folder to the other laptop carries forty seconds
+of arithmetic with it, which keying on mtime would re-spend for having copied a file. A different rip has a different size.
+
+**The weights are NON-COMMERCIAL ONLY** (CC BY-NC-SA 4.0; the `madmom-infer` CODE is BSD-2, which is not the same thing). 3.2 MB, fetched once,
+sha256-pinned by upstream, cached outside this tree -- nothing here vendors or redistributes them. Fine for one player's own practice, a real
+constraint on anything wider, and said in the module header rather than left in a licence file nobody opens.
+
+**What this module deliberately does NOT answer is the LABELLING** -- which tracked downbeat is the tab's first bar. See the chapter above: a
+whole-bar shift is absorbed by the fitted constant, so no line fit can recover it. It reports TIMES and says nothing about which bar they
+belong to.

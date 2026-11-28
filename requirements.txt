@@ -11,3 +11,9 @@ yt-dlp>=2024.8.6
 # Install Certificates.command. Used ONLY as a fallback: where the system store
 # works it wins, and verification is never switched off. See downloader._ssl_context.
 certifi>=2024.2.2
+# The downbeat tracker behind the per-bar sync map (pickhero/audio/downbeats.py).
+# The CODE is BSD-2 and pulls only numpy and scipy; the 3.2 MB of model WEIGHTS
+# are CC BY-NC-SA 4.0 -- NON-COMMERCIAL ONLY -- and are downloaded once at
+# runtime, sha256-pinned, into a cache outside this tree. Nothing here vendors
+# or redistributes them. See that module's header.
+madmom-infer>=0.2.0
