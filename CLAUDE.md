@@ -10306,3 +10306,90 @@ constraint on anything wider, and said in the module header rather than left in 
 **What this module deliberately does NOT answer is the LABELLING** -- which tracked downbeat is the tab's first bar. See the chapter above: a
 whole-bar shift is absorbed by the fitted constant, so no line fit can recover it. It reports TIMES and says nothing about which bar they
 belong to.
+
+## DTW Is Not The Better Map, And It Is The Only Second Opinion There Is
+
+*"Ich glaube, dass wir mit DTW bessere Ergebnisse erzielen. Wenn du das auch so siehst, dann bau es mit ein."* **I do not, and the
+measurement is what says so** -- but it gets built anyway, for a narrower reason than the one he gave, which is the reason this chapter is
+worth having.
+
+**What DTW is.** The listening cuts the song into 20-second windows and asks each one independently *"where in the recording does this
+window fit"*. Each answers alone and knows nothing of its neighbours, which is why window 12 can say 3:00 and window 13 say 2:45 --
+backwards, which real music cannot be, and which is Godsmack's staircase and What's Up's ±34 s. DTW finds **one** path through the whole
+song under the constraint that both sides only ever move forward, so bar 50 can never land before bar 49. **The listening makes N
+independent guesses; DTW makes one decision about the whole song** -- the same structural advantage Songsterr's per-bar map has, computed
+locally.
+
+**Measured on all six songs here that have a tab and a recording**, both maps evaluated through the app's own `SyncMap` and scored held out
+(points fitted on half the windows, read on the other half):
+
+| song | listening, med / p90 / worst | DTW |
+|---|---|---|
+| Thunder | **0 / 12 / 23 ms** | 170 / 441 / 513 |
+| Born To Be My Baby | **10 / 30 / 200** | 154 / 260 / 485 |
+| I'd Die For You | **13 / 34 / 91** | 99 / 225 / 355 |
+| Kid Rock | **12 / 33** / 19461 | 264 / 676 / 19163 |
+| What's Up | **30 / 60 / 60** | 252 / 321 / 334 |
+| **Godsmack** | **37** / 5753 / 8074 | 321 / **2098 / 2628** |
+
+And against the one referee from OUTSIDE the chroma machinery -- Songsterr's own 149-bar map for Born To Be My Baby, another party,
+another method: **listening 42 ms, DTW 91 ms.**
+
+**The listening wins the median on every single song by a factor of five to twenty, and wins the outside referee too.** The reason is the
+evidence per reading: `drift_curve` correlates a twenty-second window, which is **430 chroma rows**, while DTW aligns row against row at
+46 ms resolution where one frame's chroma is noisy. So DTW's advantage is purely structural, and structure pays only where the listening
+is **wrong**, never where it is merely imprecise -- which is exactly what the table shows: DTW wins the tail on Godsmack alone, the one
+song whose listening is on record as a line fitted through wrong-chorus matches.
+
+- **It is not a calibratable offset either.** The systematic error is **per song** (-66 to -321 ms), and with each song's own bias removed
+  AND the path smoothed over three seconds it still reads 30-232 ms. Smoothing helps two songs and hurts one, so it is not built: a knob
+  that changes nothing measurable in the role this has is the reason `onset_min_interval_ms` lasted an hour.
+- **synctoolbox is refused**, and not on taste: it pulls librosa, numba, pandas and matplotlib onto a Mac where aubio already needed a
+  compiler, and its own `win_len_smooth` is in FRAMES against an assumed 50 fps where this project's chroma runs at 21.53 -- a parameter
+  trap that has already cost one wrong rejection here. The whole thing is 120 lines of numpy on the chroma `autosync` already computes,
+  **0.5 s a song**, and the earlier measurement said the *finest level alone* was the best configuration, so the multi-scale part was
+  never what helped.
+
+### What it is for, which is a labelling and not a map
+
+The downbeat tracker reports precise bar TIMES and says nothing about which tracked downbeat is the tab's first bar -- a whole-bar shift
+is absorbed by the fitted constant, so no line fit can recover it. Option A takes the labelling where two independent coarse maps agree
+and asks for one `Shift+S` where they do not, and **until now there was one coarse map.** That needs half a bar of accuracy, not
+milliseconds:
+
+| | bars | half a bar | agree | first disagreement | median gap |
+|---|---|---|---|---|---|
+| Thunder | 91 | 1538 ms | **100 %** | -- | 143 ms |
+| Born To Be My Baby | 149 | 923 | **99 %** | bar 106 | 139 |
+| I'd Die For You | 147 | 909 | **98 %** | bar 111 | 138 |
+| What's Up | 80 | 1846 | 88 % | **bar 1** | 224 |
+| Kid Rock | 194 | 804 | 87 % | **bar 3** | 238 |
+| Godsmack | 138 | 1071 | **67 %** | bar 26 | 246 |
+
+**The disagreement is a signal and not noise:** Godsmack is the one song every earlier measurement names as unreadable by the listening,
+and What's Up is the four-chord loop whose windows read +9.9, −34.4, −6.2 and +21.1 s.
+
+- **WHERE they disagree is reported, not only how often.** The snap is per bar, so a disagreement in the outro costs the outro's
+  labelling and nothing else, while one in the opening costs the whole song -- and "88 % with a 13.7 s worst" and "87 % with a 1.3 s
+  worst" read identically as a share and are not the same situation. `head_agree` over the first `HEAD_BARS` (8, two four-bar phrases) is
+  what decides whether an anchor is safe; Godsmack's opening agrees perfectly and only its later bars part company.
+- **`tools/check_dtw.py --all` is the reader**, so the module is used from the day it lands rather than sitting tested and unused -- the
+  fault this file has written up for `system_pitch`, `PAPER` and `_mp3_plan`. Nothing in the app reaches it yet; it is wired when the
+  labelling is.
+
+### Three measurement faults, all mine, and the first would have reversed the answer
+
+- **The scorer read both maps with `np.interp`, which CLAMPS at the ends where `SyncMap` extrapolates its last slope.** That charged the
+  listening for my scorer's edges: against Songsterr it read **758 ms**, and through the real `SyncMap` it reads **42**. DTW went 83 to
+  91. **I had the opposite verdict written out.** Ninth instance in this project of the instrument needing measuring first, and the tell
+  was an asymmetry rather than a control: a referee that disagreed violently with every other reading of the same song.
+- **The step weights were credited with a fault they did not cause.** The first run produced a fitted rate of **0.41** on songs whose
+  length ratio is 1.00; the weighting and the band-offset SIGN were both wrong at once, and the weight change alone moved nothing. It was
+  the sign. The weighting is still worth having -- measured on real chroma it is 1.5 to 15 points of rate (Born To Be My Baby 0.9897
+  against 0.8439, Thunder 0.9977 against 0.9420) -- but **crediting whichever variable had just moved** is the fault this file names four
+  times over, and it was committed in the comment explaining the fix.
+- **And the synthetic fixture cannot contain the weighting fault at all.** There the matching cell costs 0 and every other costs 1, so
+  nothing can bias the path: the rate tests pass on equal weights. Noise was added to close it and measured away -- even with
+  INDEPENDENT noise on each side, at every level from 0.3 to 1.5, the rate came back 1.050 either way. So the weights are asserted as a
+  PROPERTY (`weight == di`) with the real-song numbers beside them in the module, and the test file says in as many words that a fixture
+  cannot cover this one. Ten of the tests do fail on the sign, which is the fault a fixture CAN hold.
