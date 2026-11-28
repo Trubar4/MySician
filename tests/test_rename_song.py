@@ -291,7 +291,7 @@ class TestTheEditorOwnsTheKeyboardEverywhere:
 
     @pytest.mark.parametrize("key,letter", [
         (pygame.K_o, "o"), (pygame.K_s, "s"), (pygame.K_d, "d"),
-        (pygame.K_g, "g"), (pygame.K_u, "u"),
+        (pygame.K_g, "g"), (pygame.K_c, "c"),
     ])
     def test_every_shortcut_letter_is_just_a_letter(self, tmp_path, key,
                                                     letter):
@@ -303,25 +303,25 @@ class TestTheEditorOwnsTheKeyboardEverywhere:
         assert app._state == "menu", f"{letter} left the song list"
         assert app._menu._rename_text == letter
 
-    def test_shift_u_is_a_capital_u_and_not_the_tuner(self, tmp_path):
-        """U2 is a band. A text box that swallows a character is one the
-        player cannot finish a name in."""
+    def test_shift_g_is_a_capital_g_and_not_the_tuner(self, tmp_path):
+        """Guns N' Roses starts with one. A text box that swallows a
+        character is one the player cannot finish a name in."""
         _song(tmp_path)
         app = self._app(tmp_path)
         self._press(app, pygame.K_r, unicode="r")
         app._menu._rename_text = ""
-        self._press(app, pygame.K_u, mod=pygame.KMOD_LSHIFT, unicode="U")
+        self._press(app, pygame.K_g, mod=pygame.KMOD_LSHIFT, unicode="G")
         assert app._state == "menu"
-        assert app._menu._rename_text == "U"
+        assert app._menu._rename_text == "G"
 
-    def test_but_shift_u_still_reaches_the_tuner_while_searching(self,
+    def test_but_shift_g_still_reaches_the_tuner_while_searching(self,
                                                                  tmp_path):
         """That exception was asked for and it keeps working: tuning up in
         the middle of hunting for a song is exactly when it is wanted."""
         _song(tmp_path)
         app = self._app(tmp_path)
         self._press(app, pygame.K_f, unicode="f")
-        self._press(app, pygame.K_u, mod=pygame.KMOD_LSHIFT, unicode="U")
+        self._press(app, pygame.K_g, mod=pygame.KMOD_LSHIFT, unicode="G")
         assert app._state == "tuner"
 
     def test_and_o_still_opens_the_settings_when_nothing_is_being_typed(

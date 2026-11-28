@@ -539,14 +539,15 @@ class App:
         # in `event.mod` at all, and the letter went into the search box.
         # The event's own modifiers are the normal answer, the live keyboard
         # state catches a stale one, and the CHARACTER catches the rest --
-        # a capital U is the request however the layout produced it. With
+        # a capital G is the request however the layout produced it. With
         # caps lock on the two swap over, which is the price and is small:
         # the letter is still typeable, with shift held.
-        # ...but NOT while a song is being renamed. There the capital U is
-        # a letter: U2 is a band, and a text box that swallows a character
-        # is a text box the player cannot finish a name in. Searching is the
-        # case this exception was built for and it keeps it.
-        if (event.type == pygame.KEYDOWN and event.key == pygame.K_u
+        # ...but NOT while a song is being renamed. There the capital G is
+        # a letter: Guns N' Roses starts with one, and a text box that
+        # swallows a character is a text box the player cannot finish a name
+        # in. Searching is the case this exception was built for and it
+        # keeps it.
+        if (event.type == pygame.KEYDOWN and event.key == pygame.K_g
                 and shift_held(event) and not self._menu.is_renaming):
             self._open_tuner("menu")
             return
@@ -567,11 +568,14 @@ class App:
                     songs_dir, config=self._config)
                 self._state = "download"
                 return
+            # G tunes and C calibrates, which is the player's own naming:
+            # "G for Tune and C for Calibrate". One key per action -- U was
+            # a second way to the tuner and a second entry in the footer.
             if event.key == pygame.K_g:
-                self._open_calibration("menu")
-                return
-            if event.key == pygame.K_u:
                 self._open_tuner("menu")
+                return
+            if event.key == pygame.K_c:
+                self._open_calibration("menu")
                 return
 
         if (event.type == pygame.KEYDOWN

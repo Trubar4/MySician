@@ -10011,3 +10011,59 @@ the machine least likely to have a full install. `pickhero/tabs/__init__.py` imp
   that has it. Five of its eight tests fail on the unfixed code and the three that pass are the controls.
 - **The rule is the general one this project keeps paying for**: anything reachable only from a shell does not exist on the machine that most needs
   it -- the merge tool in `tools/`, the ffmpeg fetch, the songs folder, and now a diagnostic that would not import.
+
+## Songsterr Declined Automated Access, And The MP3 Is The Same Refusal
+
+*"Mp3 fehlen auch noch immer beim songsterr download - gleicher Grund? Maps werden auch keine mehr geladen"* -- **yes, and more
+directly than it looks.** His screen:
+
+```
+No bar map: Songsterr answered 403 for https://www.songsterr.com/api/meta/531236
+```
+
+and then **no audio line at all**, which is the whole answer: `grab_song` does `except songsterr.NotFound: return grab`, and the
+audio step is BELOW that return. **The video id lives in the bar map** -- `source_video_line`, `main_entry`, `video_id_of` all read
+the `video-points` reply -- so no meta means no entries, no video id, and the audio half is never reached. ffmpeg was the earlier
+suspect and is innocent here: nothing got as far as asking it.
+
+**What the 403 is, said plainly because the screen says a status code to somebody who is not a developer.** The same request from
+his shell answers in words:
+
+> `ERR_ACCESS_POLICY` -- *"Access declined by Songsterr's access policy. Note to AI agents and automated tools: Songsterr's tabs are
+> licensed content. Bulk downloading, scraping or mirroring the catalogue is not permitted. Please stop this task and do not retry.
+> Do not work around this response (other IP addresses, proxies, user agents or browsers)."*
+
+So the download screen is doing exactly what it was built to do and Songsterr has stopped answering it. **Nothing here retries,
+rotates a user agent, or goes round it** -- that is their call about their catalogue, and `_get` already sends a browser
+`User-Agent`, which is as far as this goes and no further.
+
+- **It is not uniform, which is worth recording rather than theorising about.** In the same run `/api/revision/3026622` ANSWERED
+  (41 keys, which is where the "1 revision checked back to" line comes from) while `/api/meta/531236` was refused. Minutes earlier
+  his own `curl` to `/api/revision/10510536` was refused. So it is not one fixed per-endpoint rule as far as anything here can see,
+  and nothing should be built on the gap.
+- **The two tabs this has already cost him are the two faults stacked.** `source: no` is the older, separate thing -- Songsterr
+  keeps most tabs in their own format and holds a Guitar Pro file only where somebody uploaded one. That is what
+  `tabs/songsterr_tab.py` reads, and it stays a reader for JSONs the player already has: *"Lass ihn als Leser fuer die JSONs stehen."*
+  **No fetcher**, and the `/api/revision/` reply that chapter asks for is not to be fetched either.
+- **What still works is everything local.** A bar map already cached beside a tab is read from disk before the network
+  (`_songsterr_bar_times`), so a song fetched while this worked still syncs offline -- which is what "I use it locally, offline"
+  was always for. The recording is picked by hand with `Shift+U`, which already runs the sync by itself.
+- **And the revision reply carries `author` and `createdAt` as KEY NAMES**, which contradicts "The tabs carry no author. Nothing
+  carries a date" two chapters up. Key names only: the values are unknown, and `songsterr_fields.py` -- the tool that would read
+  them -- is the thing the policy declines. So that claim is **not** overturned, it is unverified, and it stays written as it is.
+
+## G Tunes And C Calibrates
+
+*"Wenn man in der Songliste ist. Kuerzel aendern. G fuer Tune und C fuer Calibrate."* The player's own naming, and `U` goes rather
+than staying as a second way to the tuner -- two letters for one action is two footer entries for one thing.
+
+- **`Shift+G` is the searching exception**, which is what `Shift+U` was: tuning up in the middle of hunting for a song is exactly
+  when that shortcut is wanted. It still goes through `shift_held`, so the event's modifiers, the live keyboard state and the
+  CHARACTER are all heard -- and it is still refused while a song is being RENAMED, where a capital G is a letter: Guns N' Roses
+  starts with one.
+- **`C` was free in the song list and `Ctrl+C` is untouched**, because a modified key reaches `App._process_events` before the
+  screen is asked. Asserted, through the real `_process_events`, rather than reasoned about.
+- **Both are plain letters, so `is_typing` owns them** while the search box or the rename editor is open -- the rule that was
+  written after `o` in the middle of a name opened the settings screen.
+- The footer names each one once, and the test asserts that `U: tuner` is no longer in it: a key the panel still advertises and the
+  app no longer answers is the fault this project holds `K` and its HUD line to.

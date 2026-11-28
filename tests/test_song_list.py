@@ -217,9 +217,9 @@ class TestTheFavouritesFilter:
 
 
 class TestReachingTheTunerWhileSearching:
-    """A letter belongs to the search box while it is open, so U types a "u"
+    """A letter belongs to the search box while it is open, so G types a "g"
     -- and tuning up in the middle of hunting for a song is exactly when the
-    tuner is wanted. Shift+U is heard first, and the search survives it.
+    tuner is wanted. Shift+G is heard first, and the search survives it.
     """
 
     def _app(self, tmp_path):
@@ -242,13 +242,13 @@ class TestReachingTheTunerWhileSearching:
         app._open_tuner = lambda came_from: opened.append(came_from)
         return app, opened, pygame
 
-    def test_shift_u_opens_it_with_the_search_box_open(self, tmp_path):
+    def test_shift_g_opens_it_with_the_search_box_open(self, tmp_path):
         app, opened, pygame = self._app(tmp_path)
         app._menu.handle_event(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_f, unicode="f", mod=0))
         assert app._menu.is_searching
         app._handle_menu_event(pygame.event.Event(
-            pygame.KEYDOWN, key=pygame.K_u, unicode="U",
+            pygame.KEYDOWN, key=pygame.K_g, unicode="G",
             mod=pygame.KMOD_SHIFT))
         assert opened == ["menu"]
 
@@ -261,20 +261,20 @@ class TestReachingTheTunerWhileSearching:
         before = app._menu._search_text
         assert before == "ro"
         app._handle_menu_event(pygame.event.Event(
-            pygame.KEYDOWN, key=pygame.K_u, unicode="U",
+            pygame.KEYDOWN, key=pygame.K_g, unicode="G",
             mod=pygame.KMOD_SHIFT))
         assert app._menu.is_searching
         assert app._menu._search_text == before
 
-    def test_a_capital_U_with_no_shift_bit_still_reaches_it(self, tmp_path):
+    def test_a_capital_G_with_no_shift_bit_still_reaches_it(self, tmp_path):
         """What the player's machine actually sent: the key arrived carrying
-        a capital "U" and `event.mod` had no shift bit in it at all, so the
+        a capital "G" and `event.mod` had no shift bit in it at all, so the
         letter went into the search box. The character is the request."""
         app, opened, pygame = self._app(tmp_path)
         app._menu.handle_event(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_f, unicode="f", mod=0))
         app._handle_menu_event(pygame.event.Event(
-            pygame.KEYDOWN, key=pygame.K_u, unicode="U", mod=0))
+            pygame.KEYDOWN, key=pygame.K_g, unicode="G", mod=0))
         assert opened == ["menu"]
         assert app._menu._search_text == ""
 
@@ -284,19 +284,19 @@ class TestReachingTheTunerWhileSearching:
                     pygame.KMOD_LSHIFT | pygame.KMOD_NUM):
             opened.clear()
             app._handle_menu_event(pygame.event.Event(
-                pygame.KEYDOWN, key=pygame.K_u, unicode="U", mod=mod))
+                pygame.KEYDOWN, key=pygame.K_g, unicode="G", mod=mod))
             assert opened == ["menu"], mod
 
-    def test_a_plain_u_still_types_into_the_search(self, tmp_path):
+    def test_a_plain_g_still_types_into_the_search(self, tmp_path):
         """Otherwise the letter would be unreachable, which is worse than
         having to hold shift for the tuner."""
         app, opened, pygame = self._app(tmp_path)
         app._menu.handle_event(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_f, unicode="f", mod=0))
         app._handle_menu_event(pygame.event.Event(
-            pygame.KEYDOWN, key=pygame.K_u, unicode="u", mod=0))
+            pygame.KEYDOWN, key=pygame.K_g, unicode="g", mod=0))
         assert opened == []
-        assert app._menu._search_text == "u"
+        assert app._menu._search_text == "g"
 
 
 class TestEscapeIsNotOneKeystrokeFromGone:
@@ -708,3 +708,92 @@ class TestTheMouseWheel:
         menu = MenuScreen(tmp_path, config=Config())
         menu.handle_event(_wheel(-1))
         assert menu._selected == 0
+
+
+class TestGTunesAndCCalibrates:
+    """The player's own naming -- "G for Tune and C for Calibrate". One key
+    per action, so the footer names one way to each and the tuner no longer
+    answers to two letters.
+    """
+
+    def _app(self, tmp_path):
+        import pygame
+        from pickhero.config import Config
+        from pickhero.ui.app import App
+        from pickhero.ui.menu import MenuScreen
+
+        config = Config()
+        config.songs_dir = str(tmp_path)
+        app = App.__new__(App)
+        app._config = config
+        app._menu = MenuScreen(tmp_path, config=config)
+        app._state = "menu"
+        app._return_to = "menu"
+        app._tuner_menu = None
+        app._quit_armed = False
+        app._held = set()
+        went = []
+        app._open_tuner = lambda came_from: went.append(("tuner", came_from))
+        app._open_calibration = lambda came_from: went.append(
+            ("calibration", came_from))
+        return app, went, pygame
+
+    def _press(self, app, pygame, key, mod=0, unicode=""):
+        app._handle_menu_event(pygame.event.Event(
+            pygame.KEYDOWN, key=key, mod=mod, unicode=unicode))
+
+    def test_g_opens_the_tuner(self, tmp_path):
+        app, went, pygame = self._app(tmp_path)
+        self._press(app, pygame, pygame.K_g, unicode="g")
+        assert went == [("tuner", "menu")]
+
+    def test_c_opens_the_calibration(self, tmp_path):
+        app, went, pygame = self._app(tmp_path)
+        self._press(app, pygame, pygame.K_c, unicode="c")
+        assert went == [("calibration", "menu")]
+
+    def test_u_is_no_longer_a_second_way_to_the_tuner(self, tmp_path):
+        app, went, pygame = self._app(tmp_path)
+        self._press(app, pygame, pygame.K_u, unicode="u")
+        assert went == []
+
+    def test_ctrl_c_is_still_copy_and_not_the_calibration(self, tmp_path):
+        """A modified key reaches the App's own handler first, so the one
+        plain letter this took over must not have taken Ctrl+C with it."""
+        from pickhero.ui.app import App
+
+        app, went, pygame = self._app(tmp_path)
+        pygame.init()
+        copied = []
+        app._copy_screen = lambda: copied.append(True)
+        pygame.event.post(pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_c, mod=pygame.KMOD_LCTRL,
+            unicode=""))
+        App._process_events(app, pygame.Surface((10, 10)))
+        assert copied == [True]
+        assert went == []
+
+    def test_neither_fires_while_something_is_being_typed(self, tmp_path):
+        """Both are plain letters, so the search box and the rename editor
+        own them -- which is what `is_typing` is for."""
+        app, went, pygame = self._app(tmp_path)
+        app._menu.handle_event(pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_f, unicode="f", mod=0))
+        assert app._menu.is_searching
+        for key, ch in ((pygame.K_g, "g"), (pygame.K_c, "c")):
+            self._press(app, pygame, key, unicode=ch)
+        assert went == []
+        assert app._menu._search_text == "gc"
+
+    def test_the_footer_names_both_and_names_them_once(self, tmp_path):
+        """A key nobody can find is a key nobody presses -- and two letters
+        for the tuner is what this change removes."""
+        from pickhero.config import Config
+        from pickhero.ui.menu import MenuScreen
+
+        config = Config()
+        config.songs_dir = str(tmp_path)
+        text = MenuScreen(tmp_path, config=config)._hint_text()
+        assert "G: tuner" in text
+        assert "C: calibrate" in text
+        assert "U: tuner" not in text
