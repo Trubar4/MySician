@@ -162,7 +162,8 @@ class TestItTravelsThroughFindAndTheReport:
         monkeypatch.setattr(
             autosync, "measure",
             lambda tab, audio, progress=None, tolerance_ms=25.0: (
-                autosync.points_from_rows(rows), rows, (240.0, 240.1), [gap]))
+                autosync.points_from_rows(rows), rows, (240.0, 240.1),
+                [gap], None))
         assert autosync.find("tab", "audio")["key_gaps"] == [gap]
 
     def test_measure_really_asks(self, monkeypatch, tmp_path):

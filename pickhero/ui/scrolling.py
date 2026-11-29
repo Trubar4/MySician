@@ -1600,6 +1600,7 @@ class PlayingScreen:
         #: drawn every frame while it is open, and this costs a disk read.
         self._source_video: str | None = None
         self._source_video_link: str | None = None
+        self._silent_tail_read: tuple[float, int] | None | str = "unread"
         # Which page of how many the tab view last drew, so the footer can
         # say it without the drawing having to reach the footer. The page
         # number comes from the clock and not from the layout, so unlike
@@ -10627,18 +10628,43 @@ class PlayingScreen:
         """(last note, empty bars after it), when a tab ends in silence.
 
         A Guitar Pro export is regularly padded out to the end of the sheet:
-        What's Up is 80 bars of which the last ten carry nothing, so the
-        clock reads 4:55 for four minutes and thirteen seconds of music. The
-        player compared that against YouTube three times and concluded he had
-        the wrong file.
+        the old What's Up tab is 80 bars of which the last ten carry nothing,
+        so the clock reads 4:55 for four minutes and eighteen seconds of
+        music. The player compared that against YouTube three times and
+        concluded he had the wrong file.
+
+        Over the whole FILE and not the track being played, because a guitar
+        that sits out the outro is not a tab that ends in silence -- the band
+        plays on. Measured on his own songs: read from the played track,
+        "Love Walked In" reports 9 empty bars and 28 seconds of silence at
+        the end where the FILE has none at all, so the one line that exists
+        to end the "my clock does not match YouTube" confusion was delivering
+        it instead. Nothing in the folder has a file-level tail any more; the
+        old What's Up pair had ten bars of one, which is what it is for.
+
+        Read ONCE per song: every track of the file is parsed for it, and
+        this is asked from a panel redrawn every frame while it is open.
         """
-        notes = self._timeline.notes
-        bars = self._timeline.measures
+        if self._silent_tail_read == "unread":
+            self._silent_tail_read = None
+            try:
+                self._silent_tail_read = self._measure_silent_tail()
+            except Exception:
+                # A line about the clock is never worth the panel not coming
+                # up. The same rule `scan_files` and `describe_tab` follow.
+                self._silent_tail_read = None
+        return self._silent_tail_read
+
+    def _measure_silent_tail(self) -> tuple[float, int] | None:
+        """`_silent_tail` without the memo, so the memo is the only cache."""
+        song = self._whole_song_timeline()
+        notes = song.notes
+        bars = song.measures
         if not notes or len(bars) < 2:
             return None
         last = max(n.timestamp_ms + n.duration_ms for n in notes)
         empty = sum(1 for bar in bars if bar.start_ms >= last)
-        if empty < 1 or self._timeline.duration_ms - last < SILENT_TAIL_MS:
+        if empty < 1 or song.duration_ms - last < SILENT_TAIL_MS:
             return None
         return last, empty
 
@@ -10934,7 +10960,7 @@ class PlayingScreen:
                     "SYNC   no offset or rate can repair either, so nothing "
                     "was stored. Songsterr's bar map can tell them apart "
                     "(Ctrl+U, then Alt+S)",
-                ]
+                ] + self._ends_lines(report, stored=False)
             # Said before anything else and in different words, because it is
             # the one finding here that means "go and get another file"
             # rather than "place a point". The player spent a session on
@@ -10957,7 +10983,7 @@ class PlayingScreen:
                 f"can bridge that. Nothing was stored — look for a recording "
                 f"of about {format_time(report['tab_s'] * 1000)}, or a tab "
                 f"of about {format_time(report['recording_s'] * 1000)}",
-            ]
+            ] + self._ends_lines(report, stored=False)
         if not report["readable"] or len(points) < 2:
             why = (f"{report['usable']} of {report['windows']} windows agreed"
                    + (f", {report['ambiguous']} could not tell one chorus "
@@ -10976,7 +11002,7 @@ class PlayingScreen:
                 f"{why}",
                 "SYNC   nothing was stored. Shift+N/M to line it up by hand, "
                 "Shift+S to pin it there",
-            ]
+            ] + self._ends_lines(report, stored=False)
         lines = []
         covered = report["covered"]
         span = (f", {format_time(covered[0] * 1000)}–"
@@ -10994,6 +11020,7 @@ class PlayingScreen:
         said = self._tempo_gap_sentence(report, bars_match=False)
         if said:
             lines.append(f"SYNC   {said}")
+        lines += self._ends_lines(report, stored=True)
         lines += self._break_lines(report)
         return lines
 
@@ -11073,6 +11100,66 @@ class PlayingScreen:
                 f"{format_time(gap.from_s * 1000)}–"
                 f"{format_time(gap.to_s * 1000)}, the stretch may run "
                 f"further")
+
+    def _ends_lines(self, report, stored: bool) -> list[str]:
+        """Where the tab's music and the recording's music differ at the ENDS.
+
+        *"Ja der Laengencheck soll es vergleichen und mich warnen, wenn es
+        auseinanderlaeuft. Ist nur der erste und letzte Takt mehr/ oder
+        wenige - kann ich es mit einmal Syncen hinkriegen."* The second
+        sentence is the finding: a difference at an end is not a length
+        problem at all. A LEADING one is one constant, so one sync point
+        sets it; a TRAILING one costs the sync nothing, because the picture
+        simply carries on past the last note. Only a difference in the
+        middle means the two files are not the same transcription, and that
+        is what the length verdict answers.
+
+        The length check was NOT moved onto the music span, and the reason
+        is measured rather than argued -- see the comment over
+        `autosync.music_span`: on his own old What's Up pair that reading
+        invents a 12.9 % fault against the matching recording and misses a
+        40-second cut on the other. So this is said BESIDE the verdict and
+        never instead of it.
+
+        `stored` is whether a map was just stored. The leading number is the
+        offset one sync point sets, and where a map was stored the points
+        are already carrying it -- naming it there would be advice to fix
+        something that is fixed. The trailing number is said either way,
+        because it is the answer to "my picture stops while the music plays
+        on" and no map changes it.
+        """
+        ends = report.get("ends")
+        if not ends:
+            return []
+        from pickhero.audio import autosync
+        lines = []
+        lead, tail = ends["lead_s"], ends["tail_s"]
+        if not stored and abs(lead) > autosync.ENDS_LEAD_S:
+            # Signed the tab's way round: positive is a tab whose first note
+            # comes after the music does.
+            which = ("after this tab's first note" if lead > 0 else
+                     "before this tab's first note")
+            lines.append(
+                f"SYNC   the recording's music starts {abs(lead):.1f} s "
+                f"{which} — that is one constant, so one sync point "
+                f"(Shift+N/M, then Shift+S) lines it up")
+        if abs(tail) > autosync.ENDS_TAIL_S:
+            if tail < 0:
+                # The bar count is `_silent_tail`'s, which is in the same
+                # panel -- one fact per sentence. What this one adds is the
+                # comparison with the RECORDING, which that line cannot
+                # make: a tab with no empty bars at all can still stop
+                # before the music does.
+                lines.append(
+                    f"SYNC   this tab's music stops {abs(tail):.0f} s before "
+                    f"the recording's. That costs the sync nothing, and it "
+                    f"is why the picture runs out first")
+            else:
+                lines.append(
+                    f"SYNC   this tab writes {tail:.0f} s of music past the "
+                    f"end of the recording. At the END, so no point can "
+                    f"repair it and none is needed")
+        return lines
 
     def _break_lines(self, report) -> list[str]:
         """Where the tab and the recording stop being the same music.

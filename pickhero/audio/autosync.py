@@ -1179,7 +1179,7 @@ def align_to_bar_times(timeline: Timeline, audio_path: str | Path,
         # nothing on the one song it was asked for. `recording_s` is filled
         # in once the file has been decoded, which happens below anyway.
         "tab_s": timeline.duration_ms / 1000.0,
-        "recording_s": 0.0,
+        "recording_s": 0.0, "ends": None,
     }
     fitting = _distinct([_from_zero(c) for c in candidates
                          if _covers(timeline, bar_starts, c)])
@@ -1194,6 +1194,7 @@ def align_to_bar_times(timeline: Timeline, audio_path: str | Path,
 
     samples, rate = decode(audio_path)
     report["recording_s"] = (len(samples) / rate) if rate else 0.0
+    report["ends"] = ends_gap(timeline, samples, rate)
     if progress is not None and progress(0.05, "listening") is False:
         raise Cancelled()
     rec, fps = chroma_of_audio(
@@ -1394,20 +1395,145 @@ def replace_times(timeline: Timeline, bar_starts: Sequence[float],
     return Timeline(notes, timeline.metadata, measures=measures)
 
 
+# Where the MUSIC is, which is a different question from how long the file is.
+# A Guitar Pro export is regularly padded out to the end of the sheet and a
+# recording regularly fades, so both are longer than the music in them -- and
+# a difference at the ENDS means something completely different from a
+# difference in the middle. A trailing one costs the sync nothing (the picture
+# simply carries on past the last note); a leading one is ONE constant, which
+# is what a single sync point sets. Only a difference in the middle is the
+# "go and get another file" case, and that is what MAX_LENGTH_MISMATCH
+# answers over the whole written clock.
+#
+# THE LENGTH CHECK ITSELF IS NOT MOVED ONTO THIS SPAN, and the measurement is
+# why. The player's old What's Up tab -- 80 bars, 295.4 s written, its music
+# running 3.7 to 258.5 s because the last ten bars were never transcribed --
+# against the two recordings of it that exist:
+#
+#                                  written clock       music span
+#   the 4:53 master (292.5 s)      0.96 % -- right     12.91 % -- false alarm
+#   the 4:13 cut    (253.9 s)     14.04 % -- right      0.34 % -- misses it
+#
+# The span reading gets BOTH directions wrong on the one pair the change was
+# proposed for: it invents a fault on the matching recording and hides a
+# 40-second cut on the other. An untranscribed outro is a real difference in
+# the music and is not a reason to replace either file, so the written clock
+# is the honest comparison and the ends are reported beside it.
+AUDIBLE_FLOOR_DB = -45.0
+# Frame length for that floor. 50 ms is far finer than the seconds this
+# question is asked in, and short enough that a count-in beat is not averaged
+# into the silence before it.
+ENDS_FRAME_S = 0.05
+# A leading difference worth a sentence. It is the offset one sync point
+# sets, so the scale is what a player can hear as "the picture starts before
+# the music": every correct pair here sits at 0.2 to 1.1 s and the two that
+# really start apart at 2.5 and 3.1 s.
+ENDS_LEAD_S = 2.0
+# A trailing difference worth a sentence, which is the same quantity
+# SILENT_TAIL_MS already governs for the tab on its own.
+ENDS_TAIL_S = 5.0
+
+
+def music_span(timeline: Timeline) -> tuple[float, float, int, int] | None:
+    """(first note, last note's end, bars with no note at each end), in ms.
+
+    Over whatever timeline it is handed, so the CALLER decides whether this
+    is the song or one part -- and the difference is not small. Measured on
+    the player's own files, the guitar of "Love Walked In" sits out 32 bars
+    at the start and 9 at the end while the band plays through both, so a
+    span taken from one track reports padding the file has not got.
+    """
+    notes = timeline.notes
+    bars = list(timeline.measures)
+    if not notes:
+        return None
+    start = min(note.timestamp_ms for note in notes)
+    end = max(note.timestamp_ms + note.duration_ms for note in notes)
+    ends = [bars[i + 1].start_ms if i + 1 < len(bars) else timeline.duration_ms
+            for i in range(len(bars))]
+    lead = sum(1 for stop in ends if stop <= start)
+    tail = sum(1 for bar in bars if bar.start_ms >= end)
+    return start, end, lead, tail
+
+
+def audible_span(samples: np.ndarray, rate: int,
+                 floor_db: float = AUDIBLE_FLOOR_DB
+                 ) -> tuple[float, float] | None:
+    """Where the music is in this recording, in seconds, or None if nowhere.
+
+    Relative to the recording's own peak, because the question is where the
+    music sits and not how loud the master was cut.
+
+    It sits on a plateau rather than on a knife edge, which is the only
+    reason a fixed floor is honest here: measured over the eight recordings
+    to hand at every floor from -50 to -35 dB, the start moves by at most
+    0.1 s on six of them and 1.8 s on the one with a real fade-in, and the
+    end by at most 2.3 s on a four-minute file.
+    """
+    if rate <= 0 or len(samples) == 0:
+        return None
+    hop = max(1, int(rate * ENDS_FRAME_S))
+    frames = len(samples) // hop
+    if frames < 1:
+        return None
+    block = samples[:frames * hop].reshape(frames, hop).astype(np.float64)
+    rms = np.sqrt((block * block).mean(axis=1))
+    peak = float(np.abs(samples).max())
+    if peak <= 0:
+        return None
+    loud = 20.0 * np.log10(np.maximum(rms, 1e-12) / peak)
+    over = np.flatnonzero(loud > floor_db)
+    if len(over) == 0:
+        return None
+    return float(over[0]) * ENDS_FRAME_S, float(over[-1] + 1) * ENDS_FRAME_S
+
+
+def ends_gap(timeline: Timeline, samples: np.ndarray,
+             rate: int) -> dict | None:
+    """How far the tab's music and the recording's music differ at the ENDS.
+
+    Both signed the same way round: POSITIVE means the tab's music is the
+    later of the two. So a positive `lead_s` is a tab whose first note comes
+    after the music does, and a negative `tail_s` is a tab whose music stops
+    before the recording's.
+
+    `lead_s` is the one that matters and it is the player's own reading of
+    it: *"Ist nur der erste und letzte Takt mehr/ oder wenige - kann ich es
+    mit einmal Syncen hinkriegen."* A leading difference is one constant, so
+    one sync point sets it; a trailing one costs the sync nothing at all.
+    """
+    tab = music_span(timeline)
+    rec = audible_span(samples, rate)
+    if tab is None or rec is None:
+        return None
+    start, end, lead_bars, tail_bars = tab
+    rec_start, rec_end = rec
+    return {
+        "tab_start_s": start / 1000.0, "tab_end_s": end / 1000.0,
+        "rec_start_s": rec_start, "rec_end_s": rec_end,
+        "lead_s": start / 1000.0 - rec_start,
+        "tail_s": end / 1000.0 - rec_end,
+        "lead_bars": lead_bars, "tail_bars": tail_bars,
+    }
+
+
 def measure(timeline: Timeline | str | Path, audio_path: str | Path,
             progress: Callable[[float, str], bool] | None = None,
             tolerance_ms: float = SIMPLIFY_MS
             ) -> tuple[list[tuple[float, float]],
                        list[tuple[float, float, float]],
-                       tuple[float, float], list[KeyGap]]:
+                       tuple[float, float], list[KeyGap], dict | None]:
     """Measure this recording against this tab.
 
-    Returns (points, rows, (tab seconds, recording seconds), key gaps). The
-    rows come back as well as the points, because "how many windows were
+    Returns (points, rows, (tab seconds, recording seconds), key gaps, ends).
+    The rows come back as well as the points, because "how many windows were
     usable" is the difference between a song this could not read and a song
     that is already in sync; the lengths, because two files of different
-    lengths are not the same transcription and no map can bridge that; and
-    the key gaps, because the chroma is in hand here and nowhere else.
+    lengths are not the same transcription and no map can bridge that; the
+    key gaps, because the chroma is in hand here and nowhere else; and the
+    ends, for the same reason -- the decoded samples are here and decoding a
+    five-minute file a second time to ask where its music starts would be
+    seconds spent on one subtraction.
     """
     def stage(share: float, base: float, span: float, what: str):
         if progress is None:
@@ -1423,14 +1549,19 @@ def measure(timeline: Timeline | str | Path, audio_path: str | Path,
     else:
         tab = chroma_of_tab_file(timeline, fps)
     lengths = (len(tab) / fps, len(samples) / rate)
+    # Before the early return, because the ends are the one thing worth
+    # saying about a pair this could not read at all: a leading difference
+    # is the single sync point that song then needs by hand.
+    ends = (ends_gap(timeline, samples, rate)
+            if isinstance(timeline, Timeline) else None)
     if len(tab) == 0 or len(rec) == 0:
-        return [], [], lengths, []
+        return [], [], lengths, [], ends
     rows = drift_curve(tab, rec, fps, stage(1, 0.5, 0.5, "comparing"))
     # Measured at 0.07 s on a five-minute song, against the 0.12 s the lag
     # search itself costs, so it runs on every measurement rather than
     # behind a key nobody would press twice.
     return (points_from_rows(rows, tolerance_ms), rows, lengths,
-            key_check(tab, rec, fps, rows))
+            key_check(tab, rec, fps, rows), ends)
 
 
 def find_points(timeline: Timeline | str | Path, audio_path: str | Path,
@@ -1439,7 +1570,7 @@ def find_points(timeline: Timeline | str | Path, audio_path: str | Path,
                 ) -> tuple[list[tuple[float, float]],
                            list[tuple[float, float, float]]]:
     """Just the points and the rows, for the tools and the tests."""
-    points, rows, _, _ = measure(timeline, audio_path, progress, tolerance_ms)
+    points, rows = measure(timeline, audio_path, progress, tolerance_ms)[:2]
     return points, rows
 
 
@@ -1451,11 +1582,16 @@ def find(timeline: Timeline | str | Path, audio_path: str | Path,
     The app needs both, and it needs them to agree -- a report derived from a
     second measurement could disagree with the map that was stored.
     """
-    points, rows, (tab_s, rec_s), key_gaps = measure(
+    points, rows, (tab_s, rec_s), key_gaps, ends = measure(
         timeline, audio_path, progress, tolerance_ms)
     report = read_report(
         rows, timeline if isinstance(timeline, Timeline) else None)
     report["key_gaps"] = key_gaps
+    # Beside the length verdict and never instead of it -- see the comment
+    # over `music_span`: a span comparison gets the player's own pair wrong
+    # in both directions. What the ends say is WHERE a difference sits, and
+    # a difference at an end is either free or one sync point.
+    report["ends"] = ends
     report["tab_s"] = tab_s
     report["recording_s"] = rec_s
     longer = max(tab_s, rec_s, 1e-9)

@@ -4161,6 +4161,11 @@ pickhero/
 - `tests/test_doctor.py` -- the machine check: that a raising check becomes a LINE rather than a traceback that hides the other
   eleven, and that exact digital silence is told apart from a quiet room. Three of its rules were verified by breaking the tool on
   purpose; the rest drive the real `run()`
+- `tests/test_ends_gap.py` -- where the tab's music and the recording's music differ at the ENDS: the two readings of the
+  player's own pair that made the length check keep the whole written clock (a matching recording refused and a 40-second cut
+  missed, both asserted through the real `find`), the leading number said only where nothing was stored, and the empty-bars line
+  reading the FILE rather than the played track -- which fails on the unfixed code, with a file that really ends in silence as
+  the control
 - `tests/test_unreadable_notes.py` — the GPIF `-1` fret (a muted string with no number), and that one note the reader cannot place no longer takes the whole track; 19 of its 23 fail on the unfixed code and the four that pass are the controls
 - `tests/test_detector.py` — feed known sine waves to aubio, verify correct note detection
 - `tests/test_tempo_sections.py` — the run split by the speed each stretch was played at, the strip tick, and that the completion screen says it
@@ -10086,6 +10091,63 @@ said at all — and that half was nearly missed, because the obvious version onl
 - **What is NOT claimed: there is no song in the folder where it now names a tempo.** The one that did has been replaced by a better transcription. It
   is kept because it is the correct way to ask the question and because it silences a wrong answer that is live today — not because a song currently
   needs it.
+
+## A Difference At The ENDS Is Not A Difference In LENGTH
+
+*"Ja der Laengencheck soll es vergleichen und mich warnen, wenn es auseinanderlaeuft. Ist nur der erste und letzte Takt mehr/ oder wenige -
+kann ich es mit einmal Syncen hinkriegen."*
+
+**The first sentence was measured and refused; the second is the finding, and it is his.** The length check compares the whole WRITTEN clock, and
+the proposal was to compare the MUSIC instead -- first to last bar carrying a note -- since a tab padded out to the end of the sheet reads minutes
+longer than the piece. Measured on his own old What's Up tab (80 bars, 295.4 s written, its music running 3.7 to 258.5 s because the last ten bars
+were never transcribed) against **both** recordings of it that exist:
+
+| | the written clock | the music span |
+|---|---|---|
+| the 4:53 master (292.5 s) -- the SAME edit | **0.96 % -- right** | **12.91 % -- a false alarm** |
+| the 4:13 cut (253.9 s) -- a DIFFERENT edit | **14.04 % -- right** | **0.34 % -- misses it** |
+
+**The span reading gets both directions wrong on the one pair the change was proposed for**: it invents a fault on the matching recording and
+hides a forty-second cut on the other. An untranscribed outro is a real difference in the music and is not a reason to replace either file, so
+the verdict stays on the clock -- and the ends are reported beside it, which is what his second sentence describes.
+
+- **Both numbers are signed the TAB's way round**, at both ends, so they can be read without looking up which. `ends_gap` returns `lead_s` (the
+  tab's first note against the recording's first music) and `tail_s` (the tab's last note against the recording's last).
+- **A leading difference is ONE constant, so one sync point sets it.** That is his sentence exactly, and it is the number the line names --
+  measured on the new What's Up, the recording's music starts 2.5 s after the tab's first note.
+- **A trailing one costs the sync nothing**, because the picture simply carries on past the last note. Only a difference in the MIDDLE means the
+  two files are not the same transcription, and `MAX_LENGTH_MISMATCH` already answers that over the clock.
+- **The leading line is said only where nothing was stored.** Where a map was stored the points are already carrying the constant, so naming it
+  would be advice to fix something that is fixed. The trailing line is said either way: no map changes it, and it is the answer to "my picture
+  runs out while the music plays on".
+- **`ENDS_LEAD_S` is 2 s and `ENDS_TAIL_S` is 5 s**, and the second is the quantity `SILENT_TAIL_MS` already governs for the tab on its own.
+  What they produce over the eight pairs to hand: silence on **four correct ones** (Born To Be My Baby, I'd Die For You, Thunder, Kid Rock, whose
+  ends sit at 0.1 to 4.9 s) and a sentence on the four that have something to say -- the new What's Up's 2.5 s lead, Godsmack's 8 s of music past
+  the end of its recording, and the old pair's 33 s untranscribed outro and 3.0 s lead.
+- **`audible_span` sits on a plateau rather than on a knife edge**, which is the only reason a fixed floor is honest: over those eight recordings
+  at every floor from -50 to -35 dB the start moves by at most 0.1 s on six of them and 1.8 s on the one with a real fade-in. Relative to the
+  recording's own peak, because the question is where the music sits and not how loud the master was cut.
+- **It is computed where the samples already are.** `measure` has them decoded; asking a five-minute file a second time where its music starts
+  would be seconds spent on one subtraction.
+
+### And the line about empty bars was measuring the track
+
+**`_silent_tail` read the timeline being PLAYED**, so a guitar that sits out the outro reported a tab ending in silence. Measured on his own
+songs:
+
+| | the played track says | the FILE says |
+|---|---|---|
+| **Thunder, "Love Walked In"** | **9 empty bars, 28 s of silence** | **nothing at all** |
+| Born To Be My Baby | 7 bars of its own silence at the START | nothing |
+| everything else in the folder | nothing | nothing |
+
+So the one line that exists to end the *"my clock does not match YouTube"* confusion was delivering it instead, on a song in his folder today. It
+reads `_whole_song_timeline()` now -- and **read once per song**, because every track of the file is parsed for it and it is asked from a panel
+redrawn every frame while it is open.
+
+**The old What's Up tab is what the line is for and it still fires there**: ten bars at the end with no note on any pitched track. Nothing in the
+folder has a file-level tail any more, which is also why this went unnoticed -- the only songs that could show it were the ones that had been
+replaced.
 
 ## Most Songsterr Tabs Have No Guitar Pro File, And That Is Not A Dead End
 
