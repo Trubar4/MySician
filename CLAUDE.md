@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Desktop guitar practice app. Scrolling Guitar Pro tabs with real-time pitch detection and visual hit/miss feedback. Python, PyGame, aubio, pyguitarpro. Must run on low-end hardware (no ML, no GPU).
+Desktop guitar practice app. Scrolling Guitar Pro tabs with real-time pitch detection and visual hit/miss feedback. Python, PyGame, aubio, pyguitarpro. The **playing** path must run on low-end hardware with no ML, no GPU and no network; learning a song may use all three -- see "Two Halves, And Only One Has To Be Cheap".
 
 ## Language & Stack
 
@@ -12,7 +12,37 @@ Desktop guitar practice app. Scrolling Guitar Pro tabs with real-time pitch dete
 - **pyguitarpro** for reading GP3/GP4/GP5 tab files
 - **pygame** for UI rendering (scrolling display, game loop)
 - **pygame.mixer** for backing track / metronome playback
-- No ML frameworks. No TensorFlow, no CREPE, no PyTorch. Detection is signal-processing only.
+- No ML framework and no GPU **in the playing path**: the detector is signal processing only (no TensorFlow, no CREPE, no PyTorch in the audio
+  callback). Learning a song is the other half -- `audio/downbeats.py` is a BLSTM ensemble and is allowed there. See "Two Halves, And Only One
+  Has To Be Cheap".
+
+## Two Halves, And Only One Has To Be Cheap
+
+*"Fuer mich ist es ok, wenn Songs zum Syncen Internet brauchen. Ich muss ja sowieso alles laden. Nur spaeter beim Spielen/Ueben will ich
+gerne offlinefaehig sein. Das gleiche gilt fuer ML Use. Beim Spielen muss es ohne gehen. Fuers Syncen ist mir alles recht."*
+
+So the line was never "offline-first" and never "no ML". It is **which half**:
+
+| | network | ML | GPU | has to keep a frame budget |
+|---|---|---|---|---|
+| **learning a song** -- download, measure the sync, build a stretched copy | yes | yes | if it ever helps | no: once per song, on a worker thread, with a countdown on screen |
+| **playing it** -- the game loop, the detector, the matcher, every view | **never** | **never** | **never** | **yes, 60 times a second** |
+
+- **A song that has been learnt is a FOLDER.** Tab, recording, bar map, sidecar, sync points, runs -- all beside each other under one name, so
+  the practising itself asks nothing of anybody. That is what "offline-first" was always protecting, and it is untouched: the measurement
+  happens once and what it produces is a file.
+- **Nothing is ever uploaded, and that half of the rule does NOT move.** The old sentence was two rules in one: *fetch* and *send*. Only
+  fetching is relaxed. No accounts, no cloud sync, no telemetry, nothing about the player's playing leaves their machine -- and Songsterr
+  stays the only service fetched FROM, one-way, writing everything to disk beside the tab.
+- **The detector is not the sync, and conflating them is what made the old rule wrong.** aubio YIN runs in the audio callback 86 times a
+  second on a machine that is also drawing 60 frames; that is the constraint "no ML" was ever about, and it still holds absolutely.
+  `audio/downbeats.py` is eight BLSTMs that run for 40 s once in a song's life. The two have nothing in common but the word.
+- **An optional dependency may never become a hard one.** The tracker is `pip install`-able and is absent on a fresh machine: `available()`
+  says so in one sentence rather than raising, the app opens, the song plays, and exactly one sync source is missing. Same for the network --
+  a song whose sync was never measured is still a song to practise, with a per-song offset and `Shift+S`.
+- **What this does NOT license is a model in the frame.** Anything that would have to be asked per note, per strike or per frame is still
+  signal processing against a known answer, which is what `chord_verify.py` is and why it is allowed.
+
 
 ## Architecture
 
@@ -9050,16 +9080,19 @@ is still open.
 
 ## What NOT To Do
 
-- Don't add ML-based pitch detection. aubio YIN is sufficient and runs everywhere.
+- Don't add ML-based pitch detection. aubio YIN is sufficient and runs everywhere. ML in the SYNC path is a different question and is
+  allowed -- see "Two Halves, And Only One Has To Be Cheap".
 - Don't create a web UI or Electron wrapper. This is a desktop app.
-- Don't add accounts, cloud sync, or anything that sends the player's playing anywhere. Offline-first, local files only.
+- Don't add accounts, cloud sync, or anything that **sends** the player's playing anywhere. Nothing is ever uploaded. **Fetching** is the other
+  half: it is allowed while a song is being LEARNT, and once it is learnt, practising it must work with no network at all. See "Two Halves,
+  And Only One Has To Be Cheap".
   **Songsterr is the one exception and it is one-way**: the download screen fetches a tab, its bar map and the audio of the recording
   that map was made against, and everything it fetches is written to disk beside the tab so the song works on a machine with no
   network from then on. Nothing is uploaded, nothing is accounted for, nothing is remembered anywhere but the player's own folder.
   Asked for by name: *"Wenn wir beim Downloader explizit Songsterr nutzen (keine anderen Dienste) ... Ich gebe die Daten nicht weiter
   und nutze sie nur lokal offline."* **Songsterr only** -- no second service, no search across the web.
 - Don't over-abstract. Simple classes, no deep inheritance hierarchies. This is a ~3K LOC app, not a framework.
-- Don't add **blind** polyphonic transcription ("here is audio, name every note") and don't add ML. aubio YIN is monophonic and stays the note detector.
+- Don't add **blind** polyphonic transcription ("here is audio, name every note") and don't add ML **to the detector**. aubio YIN is monophonic and stays the note detector.
   Verifying the notes the tab already predicts is a different problem and is allowed: `audio/chord_verify.py` checks each expected string against
   the partials no other chord tone can produce. That is signal processing against a known answer, costs ~1 ms per strike, and is what makes
   per-string right/wrong feedback possible.
