@@ -4121,40 +4121,70 @@ class TestSkippingALongRest:
         assert screen._playback_ms == pytest.approx(2_000.0)
         assert "Loop" in screen._status_note_text()
 
-    def test_the_hud_speaks_only_inside_the_rest(self):
+    def test_the_offer_stands_only_inside_the_rest(self):
         screen = self._with_a_rest()
         screen._playback_ms = 500.0
-        assert screen._rest_hud_text() is None
+        assert screen._skip_offer() is None
         screen._playback_ms = 5_000.0
-        assert "E" in (screen._rest_hud_text() or "")
+        assert screen._skip_offer()[0] == "rest"
 
     def test_the_hud_goes_quiet_once_the_next_note_is_near(self):
         """Inside the lead-in there is nothing left worth skipping."""
         screen = self._with_a_rest()
         screen._playback_ms = 20_000.0
-        assert screen._rest_hud_text() is None
+        assert screen._skip_offer() is None
 
-    def test_the_outro_is_announced(self):
+    def test_the_outro_is_offered_as_the_end(self):
         notes = [self._note(0.0), self._note(500.0)]
         screen = self._screen(notes, duration_pad_ms=60_000.0)
         screen._playback_ms = 10_000.0
-        assert "Nothing left to play" in (screen._rest_hud_text() or "")
+        assert screen._skip_offer()[0] == "end"
 
     def test_the_key_is_in_the_footer(self):
         screen = self._with_a_rest()
-        assert any(text.startswith("E: Skip")
+        assert any(text.startswith("E: ")
                    for text, _ in screen.footer_segments())
+
+    def test_the_footer_carries_how_much_there_is_to_skip(self):
+        """Every other entry in that footer carries the state of the thing
+        it names; this one said "E: Skip" whether a rest was there or not,
+        so a rest was one colour change among twelve.
+
+        No dash in the quiet state: the key may still have a rest ahead of
+        here, and a dash is the positive claim `U: MP3 —` makes.
+        """
+        screen = self._with_a_rest()
+        screen._playback_ms = 0.0
+        assert self._skip_entry(screen)[0] == "E: Skip"
+        screen._playback_ms = screen._rests[0][0] + 500.0
+        text, colour = self._skip_entry(screen)
+        left = (screen._rests[0][1] - screen._playback_ms) / 1000.0
+        assert text == f"E: Skip {left:.0f} s"
+        assert colour != self._skip_entry_colour_at(screen, 0.0)
 
     def test_and_it_lights_up_while_there_is_a_rest_to_skip(self):
         """Sitting in a hole with nothing to play looks exactly like a
         picture that has stopped. The line that used to say so is gone with
         the rest of the left column, so the KEY says it instead."""
         screen = self._with_a_rest()
-        screen._playback_ms = 0.0
-        quiet = dict(screen.footer_segments())["E: Skip"]
+        quiet = self._skip_entry_colour_at(screen, 0.0)
         screen._playback_ms = screen._rests[0][0] + 500.0
-        assert screen._rest_hud_text()
-        assert dict(screen.footer_segments())["E: Skip"] != quiet
+        assert screen._skip_offer()
+        assert self._skip_entry(screen)[1] != quiet
+
+    @staticmethod
+    def _skip_entry(screen):
+        for text, colour in screen.footer_segments():
+            if text.startswith("E: "):
+                return text, colour
+        raise AssertionError("no E entry in the footer")
+
+    def _skip_entry_colour_at(self, screen, ms):
+        was, screen._playback_ms = screen._playback_ms, ms
+        try:
+            return self._skip_entry(screen)[1]
+        finally:
+            screen._playback_ms = was
 
     def test_a_note_mid_bar_still_gets_a_whole_bar_in_front_of_it(self):
         """Between one and two bars, which is the price of landing on a line
@@ -4259,9 +4289,9 @@ class TestSkippingALongRest:
         screen = self._at_bar(1_600.0,
                               [self._note(0.0), self._note(20_800.0)])
         screen._playback_ms = 17_000.0
-        assert "E" in (screen._rest_hud_text() or "")
+        assert screen._skip_offer()
         screen._playback_ms = 17_600.0
-        assert screen._rest_hud_text() is None
+        assert screen._skip_offer() is None
         screen._skip_rest()
         assert screen._playback_ms == pytest.approx(17_600.0), \
             "the key moved where the line said there was nothing left"
@@ -4299,6 +4329,79 @@ class TestSkippingALongRest:
             assert calls == []
         finally:
             pygame.quit()
+
+
+class TestARestIsAboutTheNotesYouCanSee:
+    """A stretch where every note is hidden is a rest to the player.
+
+    `_rewind_for_pause` has read the filtered notes since it was built --
+    "a note a filter hides is not an onset the player can see, so it cannot
+    be one of the three they are counting back" -- and the rests never got
+    the same rule. Measured on the player's own tab at a fret limit of 7,
+    the last rest starts visibly at 156.0 s and the key only offered it from
+    174.5: 18.5 s of empty board it refused to skip.
+    """
+
+    _MockSurface = TestSkippingALongRest._MockSurface
+    BAR_MS = TestSkippingALongRest.BAR_MS
+    _screen = TestSkippingALongRest._screen
+
+    @staticmethod
+    def _note(at_ms, fret=0):
+        return NoteEvent(timestamp_ms=at_ms, duration_ms=500.0,
+                         midi_note=40 + fret, string=6, fret=fret)
+
+    def _song(self):
+        """Visible notes, then seven bars of high frets, then visible again.
+
+        Every gap is 2 s, so the TAB has no long rest anywhere -- which is
+        what makes the filtered case a finding rather than an artefact of
+        the fixture.
+        """
+        notes = [self._note(0.0), self._note(500.0)]
+        notes += [self._note(ms, fret=15)
+                  for ms in range(3_000, 17_000, 2_000)]
+        notes.append(self._note(17_000.0))
+        return notes
+
+    def _with_limit(self, limit):
+        screen = self._screen(self._song())
+        screen._max_fret = limit
+        screen._recompute_scroll_speed(screen._last_layout)
+        return screen
+
+    def test_the_tab_itself_has_no_rest(self):
+        assert self._with_limit(24)._rests == []
+
+    def test_but_with_the_frets_filtered_out_there_is_one(self):
+        # From where the last visible note STOPS sounding, which is
+        # the rule `_build_rests` already had.
+        assert self._with_limit(7)._rests == [(1_000.0, 17_000.0)]
+
+    def test_and_the_key_skips_it(self):
+        screen = self._with_limit(7)
+        screen._playback_ms = 2_000.0
+        screen._skip_rest()
+        assert screen._playback_ms > 2_000.0
+
+    def test_while_the_unfiltered_song_rightly_refuses(self):
+        screen = self._with_limit(24)
+        screen._playback_ms = 2_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(2_000.0)
+
+    def test_nothing_left_to_play_follows_the_filter_too(self):
+        """The last onset is cached, so the one place that rebuilds the
+        rests has to drop it -- or a fret limit leaves it answering for
+        notes nobody can see."""
+        notes = [self._note(0.0), self._note(500.0),
+                 self._note(30_000.0, fret=15)]
+        screen = self._screen(notes, duration_pad_ms=20_000.0)
+        before = screen._nothing_left_ms()
+        assert before > 30_000.0
+        screen._max_fret = 7
+        screen._recompute_scroll_speed(screen._last_layout)
+        assert screen._nothing_left_ms() < 2_000.0
 
 
 class TestEAtTheEndOfTheSong:
@@ -4363,9 +4466,37 @@ class TestEAtTheEndOfTheSong:
         assert screen._playback_ms == pytest.approx(10_000.0)
         assert "Loop" in (screen._status_note_text() or "")
 
-    def test_the_hud_names_the_key_now_that_it_does_something(self):
+    def test_the_footer_names_the_key_now_that_it_does_something(self):
         screen = self._in_the_outro()
-        assert "E" in (screen._rest_hud_text() or "")
+        assert screen._skip_offer()[0] == "end"
+        assert any(text.startswith("E: End")
+                   for text, _ in screen.footer_segments())
+
+    def test_a_long_last_note_no_longer_holds_the_key_shut(self):
+        """It was the END of the last note's ring. On the player's own tab
+        the last onset is at 226.9 s, it stops sounding at 233.5 and the
+        clock runs to 235.6 -- so the key answered in the last 2.1 s of the
+        song and nowhere else."""
+        notes = [self._note(0.0), self._note(1_000.0, dur=20_000.0)]
+        screen = self._screen(notes, duration_pad_ms=40_000.0)
+        screen._audio_enabled = False
+        grace = (screen._config.timing_window_ms + screen._late_window_ms())
+        assert screen._nothing_left_ms() == pytest.approx(1_000.0 + grace)
+        screen._playback_ms = 5_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(
+            screen._timeline.duration_ms)
+
+    def test_but_not_before_the_strike_could_have_arrived(self):
+        """A verdict is settled `timing_window + late_window` after the
+        onset, and not before: that is the budget `strike_delay_budget` is
+        written from."""
+        notes = [self._note(0.0), self._note(1_000.0, dur=20_000.0)]
+        screen = self._screen(notes, duration_pad_ms=40_000.0)
+        screen._audio_enabled = False
+        screen._playback_ms = 1_100.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(1_100.0)
 
     def test_mid_song_with_no_rest_ahead_it_still_refuses(self):
         """There is music ahead, so the end of the song is not where the

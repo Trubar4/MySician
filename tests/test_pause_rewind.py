@@ -806,6 +806,60 @@ class TestItWaitsForANotePlayed:
         screen.toggle_play()
         assert screen._playback_ms == at
 
+    def test_a_second_resume_does_not_rewind_again(self):
+        """*"Ab und zu springt es weiter zurueck."*
+
+        The flag was set by `seek` alone, so the spot a REWIND landed on was
+        not a chosen spot and every further resume rewound again from it.
+        One press of space too early during the count-in cost a whole bar.
+        """
+        screen = self._playing()
+        self._frames(screen)
+        screen._playback_ms = 5 * BAR_MS
+        screen.toggle_play()
+        screen.toggle_play()
+        once = screen._playback_ms
+        assert once < 5 * BAR_MS, "the first resume gives the strokes back"
+        screen.toggle_play()
+        screen.toggle_play()
+        assert screen._playback_ms == once
+        assert screen._pause_rewinds == 1
+
+    def test_five_of_them_still_cost_one_bar_at_most(self):
+        """Measured on the player's own tab before the fix: five pause and
+        resumes with nothing played went 2.57 bars back."""
+        screen = self._playing()
+        self._frames(screen)
+        screen._playback_ms = 5 * BAR_MS
+        for _ in range(5):
+            screen.toggle_play()
+            screen.toggle_play()
+        back = 5 * BAR_MS - screen._playback_ms
+        assert back <= BAR_MS + PAUSE_REWIND_LEAD_MS
+        assert screen._pause_rewinds == 1
+
+    def test_but_a_strike_in_between_gives_them_back_again(self):
+        """Playing the passage is what the floor exists for, so replaying it
+        has to be able to happen twice."""
+        screen = self._playing()
+        self._frames(screen)
+        screen._playback_ms = 5 * BAR_MS
+        screen.toggle_play()
+        screen.toggle_play()
+        once = screen._playback_ms
+        screen._breath_s = 0.0
+        # One frame first: the anchor the resume armed drains both queues on
+        # the next frame, so a strike put there proves nothing either way.
+        self._frames(screen, 1)
+        screen._audio_capture.pending = [_strike(screen._playback_ms)]
+        self._frames(screen)
+        at = screen._playback_ms
+        screen.toggle_play()
+        screen.toggle_play()
+        assert screen._playback_ms < at
+        assert screen._pause_rewinds == 2
+        assert once != screen._playback_ms
+
     def test_the_mouse_is_the_same_key(self):
         """A click on the strip is a seek, so it is covered by being one."""
         screen = self._playing()

@@ -1319,7 +1319,9 @@ class PlayingScreen:
         self._breath_s: float = 0.0
         #: Did a seek choose the current position, with nothing played
         #: since? Then a pause does not rewind off it -- see
-        #: `_rewind_for_pause`. Set by `seek`, spent by a strike.
+        #: `_rewind_for_pause`. Set by `seek` AND by the rewind's own
+        #: landing (which is the app choosing a spot in the same sense),
+        #: spent by a strike.
         self._position_chosen: bool = False
         #: How many times the pause rewind fired, for the run log.
         self._pause_rewinds: int = 0
@@ -1510,7 +1512,7 @@ class PlayingScreen:
         # is a walk over every note and this display has been bitten
         # twice by work that looked cheap until it ran once a frame.
         self._rests: list[tuple[float, float]] = []
-        self._last_end_ms: float | None = None
+        self._last_onset_ms: float | None = None
         self._tab_engraving = None
         self._tab_due: bool = self._view == "tab"
         self._tab_error: str = ""
@@ -4034,6 +4036,7 @@ class PlayingScreen:
         self._chord_shape_at = {int(round(when)): shape
                                 for when, shape in shapes_in(self._timeline)}
         self._rests = self._build_rests()
+        self._last_onset_ms = None
         self._scroll_speed_signature = self._filter_signature()
 
     def _build_rests(self) -> list[tuple[float, float]]:
@@ -4048,10 +4051,22 @@ class PlayingScreen:
 
         The outro is deliberately NOT in here. It is the biggest hole in the
         material -- 52 s on one song's lead guitar, 37 s on its rhythm track --
-        and there is no next note to skip to, so it is announced (see
-        `_rest_hud_text`) and never offered as a jump.
+        and there is no next note to skip to, so it is `_skip_offer`'s other
+        answer rather than a rest.
+
+        **Over the notes the SCREEN shows.** A note a filter hides is not a
+        note the player can see, so a stretch where every note is hidden is
+        a rest to them whatever the tab writes -- and the key said there was
+        something coming. `_rewind_for_pause` has read it that way since it
+        was built ("a note a filter hides is not an onset the player can see,
+        so it cannot be one of the three they are counting back"); the rests
+        never got the same rule. Measured on the player's own tab at a fret
+        limit of 7, the last rest starts visibly at 156.0 s and the key only
+        offered it from 174.5 -- 18.5 s of empty board it refused to skip.
         """
-        notes = sorted(self._timeline.notes, key=lambda n: n.timestamp_ms)
+        notes = sorted((n for n in self._timeline.notes
+                        if self._note_passes_filter(n)),
+                       key=lambda n: n.timestamp_ms)
         rests: list[tuple[float, float]] = []
         sounding_to = 0.0
         for note in notes:
@@ -4060,21 +4075,39 @@ class PlayingScreen:
             sounding_to = max(sounding_to, note.end_ms)
         return rests
 
-    def _last_note_end_ms(self) -> float:
-        """When the last written note stops sounding, 0.0 for an empty track.
+    def _nothing_left_ms(self) -> float:
+        """When there is nothing left to PLAY, 0.0 for a track with no notes.
 
-        Computed ONCE, with the rests, and not on every frame. It walked every
-        note in the song and it is asked three times a frame for the HUD's
-        outro line -- on a long song that is four million iterations over the
-        eighty frames the scaling test times, and it dominated everything else
-        in the profile. Fourth time this shape has been found here: a loop
-        that starts at the beginning of the song, arriving as "it stutters,
-        and worse the longer the song has been running".
+        The last onset the screen shows, plus the window a strike on it can
+        still be delivered in -- `timing_window_ms + late_window_ms`, the
+        same budget `strike_delay_budget` is written from, so the note's
+        verdict is settled by the time this answers.
+
+        It was the END of the last note's ring, and that is the right rule
+        for an INNER rest (see `_build_rests`: skipping one would skip a note
+        still sounding and still being scored) and the wrong one here. The
+        last note is already struck and already judged; a ring is not
+        something left to play. Measured on the player's own tab: the last
+        onset is at 226.9 s, it stops sounding at 233.5 and the clock runs to
+        235.6 -- so the key that jumps to the end of the song answered in the
+        **last 2.1 s of it** and nowhere else, which is the "zu Ende springen
+        klappt nicht" that was reported.
+
+        The onset is cached, and the grace is not: the walk over every note
+        is what had to come out of the frame -- it is asked twice a frame for
+        the footer and once more by the help, and on a long song that was
+        four million iterations over the eighty frames the scaling test
+        times. `G` moves the grace mid-song, so adding it per call is what
+        stops the cache from answering for a window nobody is using any more.
         """
-        if self._last_end_ms is None:
-            self._last_end_ms = max(
-                (n.end_ms for n in self._timeline.notes), default=0.0)
-        return self._last_end_ms
+        if self._last_onset_ms is None:
+            self._last_onset_ms = max(
+                (n.timestamp_ms for n in self._timeline.notes
+                 if self._note_passes_filter(n)), default=0.0)
+        if self._last_onset_ms <= 0.0:
+            return 0.0
+        return (self._last_onset_ms + self._config.timing_window_ms
+                + self._late_window_ms())
 
     def _bar_ms_at(self, ms: float) -> float | None:
         """How long the bar at `ms` is, or None for a tab with no measures.
@@ -4165,14 +4198,14 @@ class PlayingScreen:
         already paid for several times over.
         """
         if not self._rests:
-            if self._playback_ms >= self._last_note_end_ms() > 0:
+            if self._playback_ms >= self._nothing_left_ms() > 0:
                 self._skip_to_end()
             else:
                 self._say("No long rest in this track")
             return
         rest = self._next_rest_after(self._playback_ms)
         if rest is None:
-            if self._playback_ms >= self._last_note_end_ms() > 0:
+            if self._playback_ms >= self._nothing_left_ms() > 0:
                 self._skip_to_end()
             else:
                 self._say("No rest ahead to skip")
@@ -4227,32 +4260,56 @@ class PlayingScreen:
         else:
             self._say("Jumped to the end of the song")
 
-    def _rest_hud_text(self) -> str | None:
-        """What to say while the player has nothing to play, or None.
+    def _skip_offer(self) -> tuple[str, float] | None:
+        """What E would do here: ("rest", s to the next note), ("end", s of
+        song left), or None where it would do nothing.
 
-        Only while they are actually sitting in the hole. Announcing a rest
-        before it arrives is noise on a line that is read at a glance, and the
-        moment it is worth reading is the moment nothing is happening.
+        Only while the player is actually sitting in the hole. Announcing a
+        rest before it arrives is noise on a line that is read at a glance,
+        and the moment it is worth reading is the moment nothing is
+        happening.
+
+        One reader, because three things want this answer -- the footer
+        entry, the help page and (through `_next_rest_after`) the key itself.
+        A footer that lights up while the key refuses is the fault `K` and
+        its HUD line have been held to since the timing report.
         """
         if self._playback_ms < 0 or not self._timeline.notes:
             return None
         rest = self._rest_at(self._playback_ms)
         if rest is not None:
-            # The same reader the key uses, so the line cannot offer a jump
-            # the key then refuses -- the property K and its HUD line have
-            # been held to since the timing report.
             if self._lead_in_to(rest[1]) <= self._playback_ms + 1.0:
                 return None
-            left = (rest[1] - self._playback_ms) / 1000.0
-            return f"Rest: {left:.0f} s to the next note — E skips ahead"
-        last_end = self._last_note_end_ms()
-        if last_end > 0 and self._playback_ms >= last_end:
+            return ("rest", (rest[1] - self._playback_ms) / 1000.0)
+        done = self._nothing_left_ms()
+        if done > 0 and self._playback_ms >= done:
             left = (self._timeline.duration_ms - self._playback_ms) / 1000.0
             if left < 1.0:
                 return None
-            return (f"Nothing left to play — {left:.0f} s of song to run "
-                    "— E jumps to the end")
+            return ("end", left)
         return None
+
+    def _skip_label(self, offer: tuple[str, float] | None) -> str:
+        """The footer's own words for `_skip_offer`.
+
+        Every other entry in that footer carries the state of the thing it
+        names and this one carried nothing, so a rest was one colour change
+        among twelve. The sentence that used to say it -- "Rest: 29 s to the
+        next note -- E skips ahead" -- was drawn in the left column and went
+        with the HUD cleanup; the footer is where it belongs now.
+
+        No dash where there is no offer, and that is not a style choice: a
+        dash is the positive claim `U: MP3 —` makes, and the key may still
+        have a rest AHEAD of here. `_skip_offer` deliberately speaks only
+        while the player is sitting in the hole -- announcing a rest before
+        it arrives is noise on a line read at a glance -- so the bare key is
+        the honest third state. What must never happen is the other way
+        round, the entry offering a jump the key then refuses, and that is
+        one reader.
+        """
+        if offer is None:
+            return "E: Skip"
+        return f"E: {'Skip' if offer[0] == 'rest' else 'End'} {offer[1]:.0f} s"
 
     def _build_chord_names(self) -> list[tuple[float, str]]:
         """(when, name) for every chord CHANGE in the song.
@@ -5730,6 +5787,7 @@ class PlayingScreen:
         # the outside somehow. One coloured word is the whole signal.
         sync_colour = ("feedback_close" if self._beyond_sync_line()
                        else on if self._show_sync else off)
+        skip = self._skip_offer()
         return [
             ("SPACE: play/pause", on if self._playing else off),
             (f"PgDn/PgUp: Tempo {meta.tempo} BPM ({pct}%)",
@@ -5746,7 +5804,7 @@ class PlayingScreen:
             (f"Shift+C: Chords {CHORD_LEVEL_NAMES[self._chord_level]}",
              on if self._chord_level != CHORD_BLOCKS else off),
             (f"Shift+T: View {VIEW_SHORT[self._view]}", off),
-            ("E: Skip", on if self._rest_hud_text() else off),
+            (self._skip_label(skip), on if skip else off),
             ("S: Sync", sync_colour),
             ("H: help", on if self._show_help else off),
         ] + (
@@ -6131,6 +6189,14 @@ class PlayingScreen:
         if target >= was:
             return None
         self._playback_ms = target
+        # A rewind CHOOSES this spot in exactly the sense a seek does -- the
+        # app put the playhead here and the player has not played since -- so
+        # it arms the same flag, and a strike spends it. Without that every
+        # further resume rewound again from the spot the last one landed on:
+        # measured, five pause/resumes with nothing played went 2.57 bars
+        # back, and one press of space too early during the count-in cost a
+        # whole bar. *"Ab und zu springt es weiter zurueck."*
+        self._position_chosen = True
         self._pause_rewinds += 1
         return was
 
@@ -8536,7 +8602,8 @@ class PlayingScreen:
                  + (" · recording" if self.take_line() else "")),
                 ("E: skip a long rest — lands a bar before the next note, "
                  "or at the end when nothing is left",
-                 "a rest is here" if self._rest_hud_text() else "nothing to skip"),
+                 self._skip_label(self._skip_offer()).removeprefix("E: ")
+                 if self._skip_offer() else "nothing to skip"),
                 ("I/O: loop markers   P: loop   Shift+P: drill it",
                  (self._drill.line() if self._drill is not None
                   and not self._drill.finished

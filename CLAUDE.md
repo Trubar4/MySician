@@ -4186,7 +4186,7 @@ pickhero/
 - `tests/test_track_twins.py` — a tuning nobody named being the one the tab is in, and the picker leaving out a track that is
   note for note an earlier one; four of its tests fail on the unfixed tuning strip, and the fixture builds its own GP5 rather than
   vendoring the player's file
-- `tests/test_pause_rewind.py` — the pause rewind: the arithmetic, the verdict floor through the one place a verdict is written, and the real `toggle_play` and `update()`. Its control is in the same file rather than in the old code — omitting the floor IS the old behaviour
+- `tests/test_pause_rewind.py` — the pause rewind: the arithmetic, the verdict floor through the one place a verdict is written, and the real `toggle_play` and `update()`, plus that a second resume does not rewind again (two of those three fail on the unfixed line; the third, a strike in between, is the control). Its floor control is in the same file rather than in the old code — omitting the floor IS the old behaviour
 - `tests/test_review.py` — what could not be judged, that a seek keeps the run, and the right-drag loop
 - `tests/test_runs.py` — the stored runs, and the two synthetic ones, on strings and without a screen
 - `tests/test_stats_view.py` — the list, picking two, and that marking a passage does not start playing
@@ -10755,3 +10755,60 @@ advice nobody can act on. **Fourth instance of that exact fault**, after ffmpeg,
   the tracker plausibly adds 25-45 MB for a source that is opt-in per song. The precedent cuts the other way: ffmpeg's 37 MB was taken OUT
   for a feature that does not currently work. This one works, and the frozen sentence above is already the graceful answer if the bundle is
   judged too expensive — the .exe would simply offer the other three sources.
+
+## E Worked And Said Nothing, And The Pause Wound Itself Backwards
+
+*"Kann es sein, dass das bis zum nächsten Ton springen mit e und zu Ende springen nicht mehr klappt? Wenn ich Pause klicke, soll es max.
+einen Takt zurück und sonst 3 Töne. Ab und zu springt es weiter zurück."*
+
+Four faults behind those two sentences, and the first is that **`E` works**: driven through the real screen on the player's own tab at ten
+positions, with and without his fret limit, it jumps correctly every time (0 s → 30.5, 40 → 69.8, 90 → 135.3, 175 → 222.5). What stopped
+working is everything that told him so.
+
+- **The sentence that said a rest was there is gone.** `Rest: 29 s to the next note — E skips ahead` was drawn in the left column and was
+  deleted by the HUD cleanup (`5db24f8`, *Give the screen back to the music*) — the string is still computed and reaches no pixel. Left is
+  `E: Skip` in the footer, changing colour. **And that was the one entry in that footer carrying no value**, where the other eleven each
+  show the state of the thing they name. It says `E: Skip 29 s` / `E: End 8 s` now, from one reader (`_skip_offer`).
+  **No dash in the quiet state**, and that is not a style choice: a dash is the positive claim `U: MP3 —` makes, and the key may still have
+  a rest ahead of here — `_skip_offer` deliberately speaks only while the player is sitting in the hole, because announcing a rest before it
+  arrives is noise on a line read at a glance. What must never happen is the other way round, the entry offering a jump the key refuses,
+  and that is what one reader buys.
+- **`_rest_hud_text` was deleted rather than left answering two booleans**, the tested-and-unused fault this file has written up for
+  `system_pitch`, `PAPER` and `_mp3_plan`.
+- **"Nothing left to play" asked when the last note stopped RINGING.** That is the right rule for an inner rest — `_build_rests` measures
+  from the end of the notes before it, because skipping one would skip a note still sounding and still being scored — and the wrong one at
+  the end of a song: the last note is already struck and already judged. Measured on his tab, the last onset is at **226.9 s**, it stops
+  sounding at **233.5** and the clock runs to **235.6** — so the key that jumps to the end answered in the **last 2.1 s of the song and
+  nowhere else.** It is the last onset plus `timing_window_ms + late_window_ms` now, the same budget `strike_delay_budget` is written from,
+  so the verdict is settled by the time it answers. His outro: offered from 227.2 s.
+- **And the rests were about the tab rather than about the picture.** `_build_rests` walked the whole timeline, so a stretch where every
+  note is hidden by the fret filter was not a rest and `E` refused it. `_rewind_for_pause` has read the filtered notes since it was built
+  (*"a note a filter hides is not an onset the player can see, so it cannot be one of the three they are counting back"*) — the rests never
+  got the same rule, which is the one-plan-two-readers fault at the size of one generator expression. Measured on his tab at a fret limit of
+  7: the last rest starts visibly at **156.0 s** and the key only offered it from **174.5** — 18.5 s of empty board it would not skip.
+
+### The pause wound itself backwards, and it is one line
+
+The bug, reproduced on his own acoustic track, pausing and resuming with nothing played in between:
+
+| | position | back |
+|---|---|---|
+| start | 100.00 s | — |
+| 1 pause/resume | 98.75 s | 0.57 bars |
+| 2 | 97.66 s | 1.07 |
+| 3 | 96.57 s | 1.57 |
+| **5** | **94.39 s** | **2.57 bars** |
+
+`_position_chosen` means *"chose this spot and has not played since"* and was set by `seek` alone — so the spot a REWIND landed on was not a
+chosen spot and **every further resume rewound again from it.** One press of space too early during the count-in cost a whole bar, which is
+exactly *"ab und zu springt es weiter zurück"*.
+
+- **A rewind CHOOSES its landing in exactly the sense a seek does**: the app put the playhead there and the player has not played since. So
+  it arms the same flag, and a strike spends it — which is the player's own rule, stated when the flag was built. Replay the passage and the
+  next pause gives it back again; play nothing and the key stops moving.
+- **With audio off the clock answers, exactly as before.** Nothing can say whether a note was played there, so the first playing frame clears
+  the flag, which is the documented fallback and not a second mechanism. The compounding is unchanged there, and that is said rather than
+  quietly extended: without a microphone there is no evidence either way.
+- **Two of the three new tests fail on the unfixed line and the third is the control** — a strike in between really does arm it again. And
+  the control had to drain a queue first: `_apply_audio_anchor` throws both audio queues away on the frame after a resume, deliberately, so a
+  strike put there proves nothing either way.
