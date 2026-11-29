@@ -97,6 +97,15 @@ def one(tab: Path, audio: Path | None) -> bool | None:
           f"agree {got['agree'] * 100:.0f} %   "
           f"head {got['head_agree'] * 100:.0f} %   "
           f"first bad {got['first_bad']}")
+    gap = got.get("tempo_gap")
+    if gap:
+        print(f"  tempo: written bar {gap['written_bar_ms']:.1f} ms, tracked "
+              f"{gap['tracked_bar_ms']:.1f} ms -> "
+              f"{(gap['ratio'] - 1) * 100:+.2f} %   "
+              f"{gap['written']:.0f} -> {gap['wanted']:.0f} BPM"
+              f"{'   SAID' if gap['worth_saying'] else ''}")
+    else:
+        print("  tempo: no answer (this tab does not run at one tempo)")
     if got["readable"]:
         print(f"  LABELLED {got['labelled']} bars, {len(got['points'])} "
               f"points, {got['spikes']} spike(s) refused")

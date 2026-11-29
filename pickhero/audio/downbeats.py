@@ -53,7 +53,8 @@ from typing import Callable
 
 import numpy as np
 
-from pickhero.audio.autosync import Cancelled
+from pickhero.audio.autosync import (Cancelled, TEMPO_GAP_FLOOR,
+                                     one_quarter_ms)
 from pickhero.tabs.timeline import Timeline
 
 # The activation frame rate the downbeat networks were trained at. Not a knob:
@@ -206,6 +207,109 @@ def constraints(timeline: Timeline, recording_s: float = 0.0) -> Constraint:
     return Constraint(beats_per_bar=int(sig), bpm_band=(lo, hi),
                       bars_written=len(measures), tab_s=tab_s,
                       implied_bpm=implied, tab_bpm=tab_bpm)
+
+
+# How many tracked bars a tempo answer needs. The MEDIAN of eight bar
+# lengths is already stable and anything fewer is not a song -- and unlike
+# every other use of the tracker this needs no LABELLING at all, which is
+# the whole reason it can answer a song the listening cannot read.
+MIN_TEMPO_BARS = 8
+
+# A tracked bar between these multiples of the median is a bar. The tracker
+# drops one and doubles another on real material -- 68 bars where What's Up
+# writes 80, 130 against Godsmack's 138 -- and a dropped bar is a gap of two
+# bars that would drag the median with it.
+TEMPO_BAR_BAND = (0.6, 1.6)
+
+
+def tempo_gap(timeline: Timeline, tracked: "Tracked") -> dict | None:
+    """What the written tempo would have to be to fit the recording's own
+    tracked bar lines, or None where that cannot be said.
+
+    **This is the one measurement here that needs no labelling**, and that
+    is what makes it worth having: every other use of the tracker has to
+    decide which tracked downbeat is tab bar 1, which is translation-
+    degenerate and needs a coarse map to break -- and on a song built from
+    one repeating figure there is no coarse map to be had. A MEDIAN bar
+    length does not care which bar is which.
+
+    So it answers the song the whole chroma machinery cannot. Measured over
+    the six songs here that have a tab, a recording and a tracked cache:
+
+    | song | written bar | tracked | apart |
+    |---|---|---|---|
+    | Thunder | 3076.9 ms | 3070 | **+0.23 %** |
+    | I'd Die For You | 1818.2 | 1810 | +0.45 |
+    | Kid Rock | 1607.1 | 1620 | -0.79 |
+    | Born To Be My Baby | 1846.2 | 1830 | +0.88 |
+    | Godsmack | 2142.9 | 2180 | (-1.70, abstains) |
+    | **What's Up, the OLD tab** | **3692.3** | **3570** | **+3.43** |
+
+    The songs that sync and can be answered sit inside 0.9 %, and the worst
+    pair measured -- a tab of 80 bars at one written tempo against a 4:13
+    cut of a 4:55 piece -- reads four times outside it. That pair has since
+    been replaced by a transcription of the right edit, which carries the
+    band's own tempo changes and is therefore refused here; the row is kept
+    because it is what fitted the floor. Godsmack is in the table for the
+    same reason and is NOT a reading: its tab has seven different bar
+    lengths, so `one_quarter_ms` refuses it before this is reached.
+
+    **What this is worth TODAY is a false alarm it stops.** Kid Rock's
+    length ratio reads -2.90 %, over the floor, on a tab whose bars this
+    puts within 0.79 % -- so without it the app names a tempo for a tab
+    that is written right.
+
+    **And the length ratio `written_tempo_gap` uses cannot say it.** It
+    compares the tab's whole written clock against the whole file, and both
+    ends carry padding: What's Up writes ELEVEN bars with no note in them,
+    so that ratio reads 16 % where the tempo is 3.4 % out. Measured, the two
+    disagree by 0.3 to 12.9 points over the same six songs, and the 12.9 is
+    this song. One is a direct measurement of the thing being asked about
+    and the other is a subtraction of two numbers that are mostly something
+    else.
+
+    The floor is `autosync.TEMPO_GAP_FLOOR` (2 %), reused rather than fitted
+    -- and it sits in the middle of what was measured rather than on a knife
+    edge: 0.88 % is the worst song that is written right and 3.43 % is the
+    one that is not. The tracked times are stored to 10 ms, which on a 3.6 s
+    bar is 0.3 %, so nothing below about a per cent is a reading at all
+    either. This is the constant to re-measure first if a song that is
+    written right is told it is not.
+    """
+    quarter = one_quarter_ms(timeline)
+    if quarter is None or len(tracked.bar_times) < MIN_TEMPO_BARS:
+        return None
+    if tracked.beats_per_bar <= 0:
+        return None
+    gaps = np.diff(np.asarray(tracked.bar_times, dtype=float))
+    gaps = gaps[gaps > 0]
+    if len(gaps) < MIN_TEMPO_BARS - 1:
+        return None
+    middle = float(np.median(gaps))
+    lo, hi = TEMPO_BAR_BAND
+    use = gaps[(gaps > lo * middle) & (gaps < hi * middle)]
+    if len(use) < MIN_TEMPO_BARS - 1:
+        return None
+    # Per BEAT on both sides, which is what makes a mixed-signature tab
+    # answerable: the tracker counts the signature's own beats, and the tab's
+    # quarter becomes one through its beat type.
+    beats = list(timeline.measures)
+    beat_type = next((m.beat_type for m in beats if m.beat_type), 4)
+    written_beat_ms = quarter * 4.0 / beat_type
+    tracked_beat_ms = float(np.median(use)) * 1000.0 / tracked.beats_per_bar
+    if written_beat_ms <= 0 or tracked_beat_ms <= 0:
+        return None
+    ratio = written_beat_ms / tracked_beat_ms
+    written_bpm = 60000.0 / written_beat_ms
+    return {
+        "written": written_bpm,
+        "wanted": written_bpm * ratio,
+        "ratio": ratio,
+        "written_bar_ms": written_beat_ms * tracked.beats_per_bar,
+        "tracked_bar_ms": tracked_beat_ms * tracked.beats_per_bar,
+        "bars": int(len(use) + 1),
+        "worth_saying": abs(ratio - 1.0) > TEMPO_GAP_FLOOR,
+    }
 
 
 def dbn_states(beats_per_bar: int, band: tuple[float, float]) -> int:

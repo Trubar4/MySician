@@ -1150,6 +1150,9 @@ solved by a threshold.
 - **`MAX_DRIFT_RATE` was NOT lowered.** 3 % is inside it and wrong, which is an argument for tightening — and one counter-example is not a
   calibration. The Godsmack chapter set 5 % deliberately generous, and moving it on one song would be fitting to that song.
 - **The fix for a song like this is a hand-placed point near the end** (`Shift+S`), which is what every other tool asks for too.
+- **And the diagnosis was about the FILES, not the song** — see "A Pure Loop Carries No Information, And This Song Was Never One". That tab was
+  80 bars at one tempo with eleven carrying no note, against a 4:13 cut of a 4:55 piece. With a transcription of the right edit the listening reads
+  the same song at 27 of 46 windows and covers all of it, so nothing below this bullet should be read as a property of "What's Up".
 
 ## Is It The Files Or The App? Answer That First
 
@@ -9950,6 +9953,139 @@ draws it does `if left <= 0.0`, in another file, and `TypeError: '<=' not suppor
 earlier nine were tools measuring themselves; this is the same fault with a seam instead of a measurement, and the tell was the same
 -- a control that could not contain the thing it was controlling for.
 
+
+
+## The Warp Read More Windows And Drew A Worse Map
+
+The bar-map path is 15 to 25 times more accurate than its own raw constant, and the reason is structural: `align_to_bar_times` moves every note onto
+the map and reads the RESIDUAL, so no window is internally distorted — an unwarped tab's own bars run 7.6 % fast against the recording on Carol Of The
+Bells, which is 1.5 s of smear inside a 20 s window. **DTW supplies exactly that straightening with no bar map, no network and no account, from the
+chroma already in hand, in 0.5 s.** So the obvious move was to pre-warp the tab with the DTW path and let the listening read what was left, proposed
+here as *"exactly the structure the bar-map path already has — only with DTW instead of Songsterr"*.
+
+**It works, on the figure of merit I chose, and that figure was the wrong one.** Usable windows, five songs:
+
+| | raw | DTW-warped |
+|---|---|---|
+| **What's Up** (the OLD pair, since replaced — see below) | **13/41 — nothing stored** | **21/39 — readable** |
+| Born To Be My Baby | 40/43 | 43/43 |
+| I'd Die For You | 32/42 | 39/41 |
+| Kid Rock | 42/50 | 42/50 |
+| Godsmack | 29/47 | 27/44 |
+
+More windows on three, equal on one, and a song that stored nothing now storing a map. **Then it was scored against something with a truth, and it
+loses on every single song.**
+
+- **Songsterr's own 149-bar map for Born To Be My Baby**, the one referee here from outside this app's chroma machinery, with the constant and the
+  rate fitted out: the listening reads **41.9 ms** median / 101 p90, the warp **52.5 / 159** taking its points per bar and **67.0 / 289** per window.
+- **The tracked downbeats, a second independent referee** — and one that needs no labelling, since the question is only whether each bar line lands on
+  SOME tracked downbeat. Six songs, median distance:
+
+| song | listening | warp (bars) | warp (windows) | chance level |
+|---|---|---|---|---|
+| Kid Rock | **26.0 ms** | 147.4 | 164.4 | 405 ms |
+| Born To Be My Baby | **31.8** | 55.6 | 68.6 | 458 |
+| I'd Die For You | **36.1** | 67.3 | 72.5 | 452 |
+| Thunder | **37.2** | 101.4 | 99.7 | 768 |
+| Godsmack | **68.7** | 177.3 | 187.1 | 545 |
+| What's Up (old pair) | **118.4** | 134.3 | 156.6 | 892 |
+
+The two referees agree with each other and with each other's ordering, and the warp is worse by a factor of 1.1 to 5.7 everywhere. **The extra eight
+windows on What's Up did not make its map better** — 118 → 134 ms, with a p90 of 5.7 to 8.0 SECONDS either way, which is both maps putting some
+windows on the wrong repeat.
+
+**Why: the points inherit DTW's own wobble.** DTW aligns row against row at 46 ms where `drift_curve` correlates 430 rows, so its per-bar noise is
+±100-300 ms — `without_spikes` threw away **24 of 149** bar points on Born To Be My Baby, a sixth of them. The bar-map path can take a map's shape
+because Songsterr's shape is written down; a searched shape has nothing to lend.
+
+- **The window count was a self-consistency measure and I presented it as an improvement.** After warping, every window shares one constant, so the
+  robust line and the spike filter keep readings they previously dropped — which says the readings AGREE, not that they are right. *"Ich weiss nicht,
+  wie du misst, ob Listening funktioniert... wenn es das gleiche Werkzeug ist, dann kann keine neue Erkenntnis herauskommen"*: the player had already
+  named this failure mode, and the first thing measured after it was another instrument made of the same material.
+- **So nothing was built**, which is the same answer `onset_min_interval_ms`, the 80 ms hit window and the DTW map itself got. A thing that reads more
+  and says less is not an improvement.
+
+## A Pure Loop Carries No Information, And This Song Was Never One
+
+Built to find out whether the warp could rescue a song made of one repeating figure, and it answered a different and better question. A synthetic
+four-chord loop over eighty bars of 3.69 s, with the truth in hand:
+
+| | usable windows |
+|---|---|
+| the loop, 2.4 % drift | **0 of 47** |
+| the loop, no drift at all | **0 of 47** |
+| the loop, a curved drift | **0 of 47** |
+| the same loop plus ONE non-repeating melody note a beat | **46 of 47**, 21 ms median |
+
+**Zero, with no drift at all, by every method tried.** The margin filter is right to refuse every window: a window of a repeating figure genuinely
+cannot tell one repeat from another, and no amount of pre-straightening puts information into a signal that has none. One note a beat that does not
+repeat and the same song reads to 21 ms.
+
+**And that is why "What's Up is four chords and nothing else" was a conclusion about a FILE rather than about the song.** This file has said twice that
+it is *"the hardest possible case for auto-sync"* — measured on a tab of 80 bars at one tempo with eleven bars carrying no note at all, against a
+**4:13** cut of a 4:55 piece. The player replaced both halves, and the same code reads the song straight away:
+
+| | the old pair | **the new pair** |
+|---|---|---|
+| bars / notes | 80 / 4745 | **81 / 7316** |
+| bar lengths | one (65 BPM throughout) | **five — the band's own tempo changes** |
+| bars with no note at all | **11** | **1** |
+| written length / last note | 4:55 / 4:18 | 4:54 / **4:52** |
+| recording | **4:13** | **4:53** |
+| the listening | **13 of 41 windows, nothing stored** | **27 of 46, 12 points, 0:00–4:50 of 4:50 covered** |
+| section rates | — | 0.985 to 1.016 — a band drifting, nothing more |
+
+**The transcription was not merely worse, it was of a different edit**, and the recording beside it was a cut forty seconds shorter than the piece.
+Against that pair no sync could have worked and every diagnosis pointed at the chord loop, which was the one thing about it that could not be changed.
+*"Mit diesen funktioniert unser neuer Sync ohne barmap sehr gut"* — and it is the listening doing it, with no bar map, no tracker and no network.
+
+**The lesson is the one this project keeps paying for in a new place: a measurement of a tab against a recording is a measurement of THAT PAIR.** The
+length check already says so when the two are 10 % apart; here they were 16 % apart and the padded bars hid it inside the band where only the breaks
+and the loop were ever blamed. Before anything clever is built for a song that will not sync, the first question is whether the two files are the same
+performance — and the second is whether the tab carries the tempo changes the band actually played, because this one has five bar lengths and the old
+one had a single number.
+
+## The One Tempo Answer That Needs No Labelling
+
+*"Kann es sein, dass ich ein besseres GP brauche?"* He was right, and answering it properly exposed a line the app has been getting wrong on a song
+that is written correctly.
+
+`written_tempo_gap` divides the whole written clock by the whole file — and both ends carry padding, so what it reports is partly the empty bars. The
+direct measurement is the median TRACKED bar, which the downbeat tracker has been computing all along and which nobody read: `Tracked.bar_gap` was
+tested and had no caller in the app at all, the fault this file has already written up for `system_pitch`, `PAPER` and `_mp3_plan`.
+
+| song | written bar | tracked | the bars say | the LENGTH says |
+|---|---|---|---|---|
+| Thunder | 3076.9 ms | 3070 | **+0.23 %** | -0.03 % |
+| I'd Die For You | 1818.2 | 1810 | +0.45 | -1.21 |
+| Born To Be My Baby | 1846.2 | 1830 | +0.88 | -0.68 |
+| **Kid Rock** | **1607.1** | **1620** | **-0.79** | **-2.90 — over the floor** |
+| Godsmack, What's Up | — | — | (abstain: several bar lengths) | (abstain) |
+
+**So the live value of this is a false alarm it stops.** Today the app tells the player *"this tab is 5:12 and the recording is 5:21 — either the
+written 112 BPM should be about 109, or the tab has 3 % of music the recording does not"* on Kid Rock, whose bars the tracker puts within 0.79 % of
+what is written. **A direct measurement saying yes outranks a subtraction saying maybe**, so where the tracked bars say the tempo is right, nothing is
+said at all — and that half was nearly missed, because the obvious version only replaces the sentence when it has a louder answer of its own.
+
+- **It needs no labelling, which is the whole of why it is worth having.** Every other use of the tracker has to decide which tracked downbeat is tab
+  bar 1 — translation-degenerate, so it needs a coarse map to break, and on a song the listening cannot read there is no coarse map to be had. **A
+  median does not care which bar is which**, so this is the one answer that survives exactly where the labelling is refused. Asserted as a property:
+  sliding every tracked time by any constant, dropping bars off either end, and deleting three from the middle all leave it unchanged.
+- **The floor is `autosync.TEMPO_GAP_FLOOR` (2 %), reused rather than fitted.** The songs written right sit inside 0.9 %, and the worst pair measured
+  — the old What's Up tab against its 4:13 cut — read **+3.43 %**, so 2 % sits in the middle of what was seen rather than on a knife edge. The tracked
+  times are stored to 10 ms, which on a 3.6 s bar is 0.3 %, so nothing under about a per cent is a reading either.
+- **It abstains on a tab with tempo changes**, the same rule `written_tempo_gap` already had — extracted into `autosync.one_quarter_ms`, so there is
+  one reader of "does this tab run at one tempo" rather than two. **Both songs in the folder with real tempo automations are refused by it**, which is
+  right: one number cannot describe them, and the new What's Up is one of them.
+- **Per BEAT on both sides, not per bar**, or 3/4 and 6/8 are answered as each other: the tracker counts the signature's own beats and the tab's
+  quarter becomes one through its beat type.
+- **And it is said on the REFUSED branches of the tracker's own report, which is the point rather than tidiness.** The first version put the sentence
+  only where the labelling succeeded — so a song whose labelling is refused, which is the case this exists for, would have shown nothing. **A feature
+  that cannot be seen working is indistinguishable from one that does not work**, for the sixth time in this file, and it was caught only because the
+  test was written for the refusal rather than for the happy path.
+- **What is NOT claimed: there is no song in the folder where it now names a tempo.** The one that did has been replaced by a better transcription. It
+  is kept because it is the correct way to ask the question and because it silences a wrong answer that is live today — not because a song currently
+  needs it.
 
 ## Most Songsterr Tabs Have No Guitar Pro File, And That Is Not A Dead End
 

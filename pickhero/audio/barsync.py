@@ -147,6 +147,10 @@ def _blank(timeline: Timeline) -> dict:
         "key_gaps": [], "listening": None,
         "windows": 0, "usable": 0, "ambiguous": 0,
         "took_s": 0.0, "from_cache": False, "weights_fetched": False,
+        # What the tracked bar lines say the written tempo should be. Read
+        # off the MEDIAN bar, so it needs no labelling and is therefore the
+        # one answer that survives a song the coarse maps cannot place.
+        "tempo_gap": None,
         "bpm_band": (0.0, 0.0),
     }
 
@@ -184,7 +188,8 @@ def measure(timeline: Timeline, audio_path: str | Path,
         if progress else None,
         tab_path=tab_path, use_cache=use_cache)
     report.update(tracked_bars=tracked.bars, took_s=tracked.took_s,
-                  from_cache=tracked.from_cache, bpm_band=tracked.bpm_band)
+                  from_cache=tracked.from_cache, bpm_band=tracked.bpm_band,
+                  tempo_gap=downbeats.tempo_gap(timeline, tracked))
     if tracked.bars < 2:
         return report
 

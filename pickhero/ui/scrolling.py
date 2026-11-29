@@ -10798,6 +10798,31 @@ class PlayingScreen:
         self._say(f"Songsterr {song_id} — Ctrl+S will use its bar map if the "
                   f"listening cannot read this song")
 
+    def _tracked_tempo_gap(self):
+        """What the RECORDING's own bar lines say the tempo should be.
+
+        Read off the tracked cache beside the tab, so it costs a file read
+        and is there for every sync source once the tracker has run for this
+        song at all -- it does not have to be the source in force. The
+        tracker is the only measurement here that needs no labelling, which
+        is why this can answer a song built from one repeating figure where
+        the listening reads nothing.
+        """
+        path = self._mp3_path()
+        if not path or not self._song_path:
+            return None
+        try:
+            from pickhero.audio import downbeats
+            tracked = downbeats.read_cache(
+                downbeats.cache_path(self._song_path), Path(path))
+            if tracked is None:
+                return None
+            return downbeats.tempo_gap(self._whole_song_timeline(), tracked)
+        except Exception:
+            # A tempo line is never worth a sync report that does not come
+            # up. The same rule `scan_files` and `describe_tab` follow.
+            return None
+
     def _tempo_gap_sentence(self, report, bars_match: bool) -> str:
         """What the written tempo would have to be, or "" where that cannot
         be said.
@@ -10817,10 +10842,40 @@ class PlayingScreen:
         `bars_match` is Songsterr having timed the same number of bars this
         tab has, which rules the structural cause OUT: nothing is missing,
         so the whole difference is the tempo. Without it both causes are
-        named, because nothing here can tell them apart -- What's Up looked
-        like 16 % of tempo and was mostly eight bars the recording has not.
+        named, because the LENGTH cannot tell them apart -- What's Up looked
+        like 16 % of tempo and is mostly eleven bars with no note in them.
+
+        Where the recording's own bar lines have been tracked, THAT answers
+        instead, and it answers both halves: one bar against one bar is the
+        tempo and nothing else, so there is no either/or left to name.
         """
         from pickhero.audio import autosync
+        # The tracked bar lines FIRST where they exist, because they are a
+        # direct measurement of the thing being asked about where the length
+        # ratio below is a subtraction of two numbers that are mostly
+        # something else. Measured over the six songs here, the two disagree
+        # by 0.3 to 12.9 points -- and the 12.9 is What's Up, whose ELEVEN
+        # empty bars make the ratio read 16 % where the tempo is 3.4 % out.
+        # It also removes the either/or outright: one bar against one bar
+        # cannot be a section the recording has not got.
+        #
+        # And it wins BOTH ways: where it says the tempo is right, nothing
+        # is said at all. Kid Rock's tracked bars read -0.79 % while its
+        # length ratio reads -2.9 %, which is over the floor -- so without
+        # this the app would name a tempo for a tab whose tempo had just
+        # been measured correct. A direct measurement saying yes outranks a
+        # subtraction saying maybe.
+        tracked = self._tracked_tempo_gap()
+        if tracked is not None:
+            if (not tracked["worth_saying"]
+                    or round(tracked["wanted"]) == round(tracked["written"])):
+                return ""
+            return (f"this recording's bars run "
+                    f"{tracked['tracked_bar_ms'] / 1000.0:.2f} s against "
+                    f"this tab's "
+                    f"{tracked['written_bar_ms'] / 1000.0:.2f} s — the "
+                    f"written {tracked['written']:.0f} BPM should be "
+                    f"about {tracked['wanted']:.0f}")
         tempo = autosync.written_tempo_gap(
             self._timeline, report.get("recording_s", 0.0))
         if tempo is None:
@@ -11182,11 +11237,19 @@ class PlayingScreen:
         heard = report.get("listening") or {}
         base = (f"SYNC   {tracked} bar lines tracked, this tab writes "
                 f"{report['measures']}")
+        # Said on EVERY branch, the refusals included, and that is the point
+        # of it rather than tidiness: the tempo answer is read off the median
+        # tracked bar and needs no labelling at all, so it is there exactly
+        # when the labelling is not. What's Up is the song this feature
+        # exists for and the song whose labelling is refused -- leaving it on
+        # the success path only would have shipped a line nobody could see.
+        said = self._tempo_gap_sentence(report, bars_match=False)
+        tempo = [f"SYNC   {said}"] if said else []
         if not report.get("agree") and len(heard.get("points") or []) < 2:
             # The tracker worked and there is nothing to LABEL it with. The
             # bar lines are cached beside the tab either way, which is the
             # expensive half of the run.
-            return self._key_gap_lines(report) + [
+            return self._key_gap_lines(report) + tempo + [
                 base,
                 f"SYNC   but nothing could say which tracked line is bar 1 — "
                 f"the listening kept {heard.get('usable', 0)} of "
@@ -11213,7 +11276,7 @@ class PlayingScreen:
                 opening = (f"they agree about only {share} of the bars"
                            + (f", the first disagreement at bar {bad + 1}"
                               if bad >= 0 else ""))
-            return self._key_gap_lines(report) + [
+            return self._key_gap_lines(report) + tempo + [
                 base,
                 f"SYNC   the bar lines are right and the LABELLING is not: "
                 f"{opening}, so which tracked line is bar 1 of THIS "
@@ -11240,9 +11303,7 @@ class PlayingScreen:
                if report.get("from_cache") else ""))
         # The same caveat the other two sources carry: a map cannot repair a
         # written tempo, and outside its coverage it extrapolates.
-        said = self._tempo_gap_sentence(report, bars_match=False)
-        if said:
-            lines.append(f"SYNC   {said}")
+        lines += tempo
         if report["labelled"] < report["measures"] * barsync.NEEDS_HAND:
             lines.append(
                 "SYNC   the bars with no line of their own are interpolated "

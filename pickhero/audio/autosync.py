@@ -1480,6 +1480,36 @@ def find(timeline: Timeline | str | Path, audio_path: str | Path,
     return report
 
 
+def one_quarter_ms(timeline: Timeline) -> float | None:
+    """How long a crotchet is in this tab, or None if that has no answer.
+
+    Measured per QUARTER rather than per bar, because those are not the same
+    question: Eva Under Fire's "Blow" is 84 bars of 4/4 and two of 2/4 at a
+    constant 126 BPM, so its bars come in two lengths and its tempo is a
+    single number. 3/4 and 6/8 differ the same way. A real tempo change
+    moves the quarter and is still refused -- then one number cannot
+    describe the tab at all, and a wrong one would send the player to
+    change something that is right.
+
+    One reader of that fact, because two things ask it now: what the written
+    tempo would have to be to fit the recording's LENGTH, and what it would
+    have to be to fit the recording's own tracked bar lines.
+    """
+    bars = list(timeline.measures)
+    if len(bars) < 3:
+        return None
+    quarters = []
+    for a, b in zip(bars, bars[1:]):
+        length = b.start_ms - a.start_ms
+        in_quarters = (a.beats or 4) * 4.0 / (a.beat_type or 4)
+        if length <= 0 or in_quarters <= 0:
+            return None
+        quarters.append(length / in_quarters)
+    if max(quarters) - min(quarters) > 1.0:    # a millisecond of rounding
+        return None
+    return float(np.median(quarters))
+
+
 def written_tempo_gap(timeline: Timeline, recording_s: float) -> dict | None:
     """What this tab's written tempo would have to be to fit the recording.
 
@@ -1502,17 +1532,8 @@ def written_tempo_gap(timeline: Timeline, recording_s: float) -> dict | None:
     thing entirely -- which is why one sync point fixes the start and the
     two walk apart again immediately afterwards.
     """
-    bars = list(timeline.measures)
-    if len(bars) < 3 or recording_s <= 0 or timeline.duration_ms <= 0:
-        return None
-    quarters = []
-    for a, b in zip(bars, bars[1:]):
-        length = b.start_ms - a.start_ms
-        in_quarters = (a.beats or 4) * 4.0 / (a.beat_type or 4)
-        if length <= 0 or in_quarters <= 0:
-            return None
-        quarters.append(length / in_quarters)
-    if max(quarters) - min(quarters) > 1.0:    # a millisecond of rounding
+    quarter = one_quarter_ms(timeline)
+    if quarter is None or recording_s <= 0 or timeline.duration_ms <= 0:
         return None
     ratio = (timeline.duration_ms / 1000.0) / recording_s
     return {
