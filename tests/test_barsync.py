@@ -20,6 +20,7 @@ import types
 import numpy as np
 import pytest
 
+from pickhero import run_log
 from pickhero.audio import barsync
 from pickhero.audio.syncmap import SyncMap
 from pickhero.tabs.timeline import (MeasureInfo, NoteEvent, SongMetadata,
@@ -541,7 +542,7 @@ class TestTheStoredMapSaysWhichMeasurementMadeIt:
     def test_and_the_log_names_which_of_the_two_it_was(self, tmp_path,
                                                        monkeypatch):
         screen = self._stored(tmp_path, monkeypatch, "downbeats")
-        said = screen._sync_map_words(screen._sync_map())
+        said = run_log._sync_map_words(screen, screen._sync_map())
         assert "tracked bar lines" in said
         assert "Songsterr" not in said
 
@@ -554,12 +555,12 @@ class TestTheStoredMapSaysWhichMeasurementMadeIt:
                             lambda self, p, r: [])
         screen = self._stored(tmp_path, monkeypatch, "songsterr")
         assert screen._config.mp3_map_is_made("song")
-        assert "Songsterr" in screen._sync_map_words(screen._sync_map())
+        assert "Songsterr" in run_log._sync_map_words(screen, screen._sync_map())
 
     def test_a_listened_map_is_not_made(self, tmp_path, monkeypatch):
         screen = self._stored(tmp_path, monkeypatch, "listen")
         assert not screen._config.mp3_map_is_made("song")
-        assert "listening" in screen._sync_map_words(screen._sync_map())
+        assert "listening" in run_log._sync_map_words(screen, screen._sync_map())
 
     def test_a_map_stored_before_this_says_so_rather_than_guessing(
             self, tmp_path, monkeypatch):
@@ -570,7 +571,7 @@ class TestTheStoredMapSaysWhichMeasurementMadeIt:
         screen._config.set_mp3_anchors_for(
             "song", [(0.0, -1500.0), (30_000.0, -1500.0)], made=True)
         assert screen._config.mp3_map_from("song") == ""
-        assert "not recorded" in screen._sync_map_words(screen._sync_map())
+        assert "not recorded" in run_log._sync_map_words(screen, screen._sync_map())
 
     def test_the_setting_travels_with_the_song(self):
         """A `song_*` dict, so the sidecar, the merge, forget and rename

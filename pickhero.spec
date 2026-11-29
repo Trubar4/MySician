@@ -140,6 +140,7 @@ a = Analysis(
         "pickhero.audio.downbeats",
         "pickhero.build_info",
         "pickhero.recommendations",
+        "pickhero.run_log",
         "pickhero.tabs.merge",
         "pickhero.tabs.simplify",
         "pickhero.tabs.youtube",
