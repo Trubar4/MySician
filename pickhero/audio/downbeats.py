@@ -356,15 +356,23 @@ class _Progress:
             at += width
         self._known = True
 
-    def _left(self) -> float | None:
+    def _left(self) -> float:
         """Seconds remaining, from the compute stages that really ran.
 
-        `None` while the recording's length is unknown -- which is every
-        frame before it has been decoded. A countdown reading "0 s left"
-        with forty seconds to go is worse than no countdown at all.
+        **Zero means there is no forecast**, which is every frame before the
+        recording has been decoded -- a countdown reading "0 s left" with
+        forty seconds to go is worse than no countdown at all, so the caller
+        says nothing at zero.
+
+        It returned `None` for that for a day, and the app died on it at the
+        first report: the line that draws the countdown compares against 0.0,
+        and a source with no forecast at all already passes 0.0. Two values
+        meaning "say nothing" is exactly how one of them goes unhandled --
+        and the tests could not see it, because they stub `track` out, so the
+        real forecaster never ran against the real caller.
         """
         if not self._known or self._compute_total <= 0:
-            return None
+            return 0.0
         scale = 1.0
         if self._compute_spent > 0.05:
             elapsed = time.perf_counter() - self._started - self._fixed_actual

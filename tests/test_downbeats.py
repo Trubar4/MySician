@@ -175,12 +175,20 @@ class TestTheCountdown:
 
     def test_there_is_none_until_the_length_is_known(self):
         """It read "0 s left" with forty seconds to go, because a forecast
-        over an unknown length is zero."""
+        over an unknown length is zero.
+
+        This asserted `None` for a day, and `None` is what took the app down
+        at the first report of every downbeat run -- the line that draws the
+        countdown compares against 0.0, and every source without a forecast
+        already passes 0.0. So "no forecast" is ONE value, not two, and the
+        thing being pinned here is that nothing is CLAIMED before the length
+        is known. The caller says nothing at zero.
+        """
         seen = []
         prog = downbeats._Progress(
             lambda f, w, left: seen.append((f, w, left)) or True)
         prog.say("download", "reading the recording")
-        assert seen and seen[-1][2] is None
+        assert seen and not seen[-1][2]
 
     def test_a_fast_decode_does_not_promise_a_fast_matrix_multiply(self):
         """On a 321 s song the decode ran in 0.8 s against a 1.6 s forecast,
@@ -380,9 +388,12 @@ class TestItReallyTracksRealAudio:
         fracs = [f for f, _, _ in seen]
         assert fracs == sorted(fracs)
         assert fracs[-1] == pytest.approx(1.0)
-        # The countdown is unknown before the decode and a number after it.
-        assert seen[0][2] is None
-        assert any(left is not None for _, _, left in seen)
+        # The countdown says nothing before the decode and a real number
+        # after it. "Nothing" is zero and not None: None reached the line
+        # that draws it, which compares against 0.0, and took the app down
+        # at the first report of every run.
+        assert not seen[0][2]
+        assert any(left > 0.0 for _, _, left in seen)
         assert any("net" in what for _, what, _ in seen)
 
     def test_it_can_be_abandoned_part_way(self, tmp_path):

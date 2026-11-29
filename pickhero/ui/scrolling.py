@@ -1478,7 +1478,7 @@ class PlayingScreen:
         # stands still through it is what a frozen app looks like. Zero
         # seconds means "no forecast", which is every other source -- their
         # tail is a second or two and a countdown would be noise.
-        self._auto_sync_progress: tuple[float, str, float, float] = (
+        self._auto_sync_progress: tuple[float, str, float | None, float] = (
             0.0, "", 0.0, 0.0)
         self._auto_sync_result: tuple | None = None
         # The engraved page view. Asked for on one frame and started on the
@@ -10407,12 +10407,15 @@ class PlayingScreen:
                 self._say("Fetching 3.2 MB of beat-tracking weights, once "
                           "for this machine…")
 
-        def report(fraction: float, what: str, left: float = 0.0) -> bool:
+        def report(fraction: float, what: str,
+                   left: float | None = 0.0) -> bool:
             # The wall clock goes with it so the LINE can tick between
             # reports: the tracker's last stage says nothing for twenty-odd
-            # seconds, and `left` defaults to 0 for every source that has no
-            # forecast at all.
-            self._auto_sync_progress = (fraction, what, left,
+            # seconds, and `left` is 0 for every source that has no forecast
+            # at all. None is taken as 0 as well -- it reached here once and
+            # took the app down, and a progress report is never worth a
+            # crash whatever a producer hands it.
+            self._auto_sync_progress = (fraction, what, left or 0.0,
                                         time.perf_counter())
             return self._auto_sync_thread is not None
 
@@ -11326,7 +11329,7 @@ class PlayingScreen:
             return ""
         fraction, what, left, at = self._auto_sync_progress
         line = f"SYNC   {what}… {fraction * 100:.0f} %"
-        if left <= 0.0 or at <= 0.0:
+        if not left or left <= 0.0 or at <= 0.0:
             return line
         # Floored at zero rather than going negative: a forecast that has run
         # out is a forecast that was low, and "about 0 s left" is the honest

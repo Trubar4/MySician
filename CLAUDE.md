@@ -9926,6 +9926,31 @@ a 0.400 reading does not outvote a 0.040 one. What is still said is WHERE, and t
 `tools/check_key_check.py --inject` holds all of it: the whole-song roll on every song with a recording, three partial intervals each, and an abstention
 counted as a pass rather than a miss.
 
+### The Source Had Never Once Run
+
+`Ctrl+S` on the downbeat source took the app down with a traceback, at the FIRST progress report, before the recording was even
+decoded. So that source has never run end to end on a real machine, and every number written about it here came from the harness.
+
+`_Progress._left()` returns the seconds remaining and **returned `None` while the recording's length was still unknown** -- with a
+docstring arguing for it, because a countdown reading "0 s left" with forty seconds to go is worse than no countdown. The line that
+draws it does `if left <= 0.0`, in another file, and `TypeError: '<=' not supported between instances of 'NoneType' and 'float'`.
+
+- **There were two values meaning "say nothing" and only one of them was handled.** Every source without a forecast already passes
+  `0.0`, which the line has always taken correctly. Adding a second sentinel for the same thing is how one of them goes unread, so
+  `_left()` returns 0.0 now and the comment says what zero means.
+- **And the line takes `None` anyway**, because one is the correct fix and the other holds when something else gets it wrong. A
+  progress report is never worth a crash, whatever a producer hands it.
+- **Every test of that countdown stubbed `downbeats.track` out**, so the real forecaster never met the real caller -- which is why 39
+  green tests sat on top of a source that could not start. The new one takes what the REAL `_Progress` really says before `learn()`
+  and hands it to the REAL line; it fails on the unfixed code, which is the only thing that makes it worth having.
+- **The other sources are untouched**, which is why this was not reported sooner: `auto`, `listen` and `songsterr` all pass the 0.0
+  default and never reach the None.
+
+**The general shape, for the tenth time in this file: a test that stubs the producer cannot see the producer's contract.** The
+earlier nine were tools measuring themselves; this is the same fault with a seam instead of a measurement, and the tell was the same
+-- a control that could not contain the thing it was controlling for.
+
+
 ## Most Songsterr Tabs Have No Guitar Pro File, And That Is Not A Dead End
 
 *"Mit dem Songsterr Downloader konnte ich das GP downloaden selbst. Das kam auch bei den naechsten 3 anderen Songs."* Four songs in a row answered

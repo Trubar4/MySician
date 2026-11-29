@@ -449,6 +449,34 @@ class TestTheCountdownTicks:
         assert "40 s" in first
         assert "30 s" in later
 
+    def test_what_the_real_forecaster_says_is_what_the_line_can_take(
+            self, tmp_path, monkeypatch):
+        """The two halves of this contract live in two files, and for a day
+        they disagreed: `_Progress._left()` returned None before the
+        recording's length was known, the line compared it with 0.0, and the
+        app died on the FIRST report of every downbeat run -- before the
+        decode, so the source had never once run.
+
+        Every other test here stubs `track` out, so the real forecaster
+        never met the real caller. This one takes what the real one really
+        says and hands it to the real line.
+        """
+        from pickhero.audio import downbeats
+
+        said: list[tuple[float, str, object]] = []
+        prog = downbeats._Progress(
+            lambda frac, what, left: said.append((frac, what, left)) or True)
+        prog.say("download", "reading the recording", 1.0)   # before learn()
+        assert said, "the forecaster reported nothing at all"
+        _, _, left = said[0]
+
+        screen = self._screen(tmp_path, monkeypatch)
+        screen._auto_sync_progress = (0.1, "reading the recording", left,
+                                      time.perf_counter())
+        line = screen._auto_sync_line()        # raised TypeError on None
+        assert "reading the recording" in line
+        assert "left" not in line, "no length yet, so there is no forecast"
+
     def test_over_a_minute_reads_as_minutes(self, tmp_path, monkeypatch):
         screen = self._screen(tmp_path, monkeypatch)
         screen._auto_sync_progress = (0.1, "tracking the beat", 75.0,
