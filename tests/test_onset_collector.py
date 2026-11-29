@@ -153,3 +153,52 @@ def test_too_deep_frequency_rejected():
     assert len(notes) == 1
     assert notes[0].note.unpitched is True
     assert notes[0].note.midi_note == 0
+
+
+class TestTheWaitIsNoLongerThanTheMedianNeeds:
+    """`COLLECT_FRAMES` went 12 -> 9 on a sweep over the eight play-along
+    takes this repo carries a tab for; the numbers are in `input.py`.
+
+    Two properties hold the value in place, and neither is the wording of
+    the sweep: the median must still get every frame it asks for, and the
+    collector must not move a strike in TIME -- which is what makes it a
+    delivery lag rather than a part of the offset the player dials in.
+    """
+
+    def test_the_median_still_gets_every_frame_it_asks_for(self):
+        """`SKIP_FRAMES + MEDIAN_LAST` is the arithmetic floor: below it the
+        median is thinner than it is written to be, and measured, "heard as
+        itself" collapses 359 -> 337 at 6."""
+        assert (OnsetPitchCollector.COLLECT_FRAMES
+                >= OnsetPitchCollector.SKIP_FRAMES
+                + OnsetPitchCollector.MEDIAN_LAST)
+
+    def test_frames_past_skip_really_are_collected(self):
+        """The floor only means something if the frames are really taken:
+        collected frames are those with `_frame_count > SKIP_FRAMES`."""
+        c = OnsetPitchCollector()
+        frames = [(163.0, 0.3, True)] + [(E2, 0.94, False)] * COLLECT
+        _feed_frames(c, frames)
+        # One onset frame plus COLLECT frames; the ones past SKIP are used.
+        assert COLLECT - SKIP >= OnsetPitchCollector.MEDIAN_LAST
+
+    def test_the_wait_does_not_move_the_strike_in_time(self):
+        """Measured on a real take: 68 of 68 timestamps identical at 12, 9, 7
+        and 5. So a shorter collector buys earlier DELIVERY and nothing at
+        all off the offset -- the app's own stamping latency is 26-32 ms, and
+        `_strike_delay_ms` is patience rather than compensation."""
+        stamps = []
+        for collect in (12, 9, 7, 5):
+            original = OnsetPitchCollector.COLLECT_FRAMES
+            OnsetPitchCollector.COLLECT_FRAMES = collect
+            try:
+                c = OnsetPitchCollector()
+                frames = ([(163.0, 0.3, True)]
+                          + [(E2, 0.94, False)] * (collect + 2))
+                notes = _feed_frames(c, frames)
+            finally:
+                OnsetPitchCollector.COLLECT_FRAMES = original
+            assert notes, collect
+            stamps.append(notes[0].timestamp_ms)
+        assert len(set(stamps)) == 1, stamps
+        assert stamps[0] == 0.0

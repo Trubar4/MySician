@@ -117,8 +117,49 @@ class OnsetPitchCollector:
     # dominated by the previous note / attack transient)
     SKIP_FRAMES = 3
     # Total frames after the onset before the strike is finalized
-    # (~128 ms at 48 kHz / hop 512); a re-strike finalizes earlier
-    COLLECT_FRAMES = 12
+    # (~116 ms at 44.1 kHz / hop 512); a re-strike finalizes earlier.
+    #
+    # **Nine is where the measurement stops paying, and it was 12.** Swept
+    # over the eight play-along takes this repo carries a tab for (1440
+    # written notes, alignment and tempo fitted ONCE at 12 so a collector
+    # that changes the strikes cannot also choose the grid it is judged
+    # against):
+    #
+    #     COLLECT  pipeline    HIT  CLOSE  heard as itself  wrong-chord gap
+    #          12    151 ms    946     18              363       61.5 points
+    #          10    128 ms    950     17              362       61.5
+    #           9    116 ms    950     17              362       61.5
+    #           8    104 ms    953     14              361       59.8
+    #           7     93 ms    959     11              359       57.7
+    #           6     81 ms    958     10              337       --
+    #
+    # A SHORTER wait is slightly MORE accurate, which is the opposite of
+    # what the constant assumed: by 151 ms the next note of a fast passage
+    # is already sounding, so the median of the last frames is taken from
+    # audio the strike no longer owns. Down to 9 nothing measured moves for
+    # the worse at all.
+    #
+    # Below that it starts paying, and in the one direction this project
+    # must not pay in: `check_power_chord_credit.py` -- a correct take
+    # scored against the tab a semitone away -- loses 1.7 points of its
+    # conviction gap at 8 and 3.8 at 7, because a less settled pitch comes
+    # back unpitched more often and the strum credit then turns a wrong
+    # chord green. The arithmetic FLOOR is 7 (`SKIP_FRAMES + MEDIAN_LAST`:
+    # the shortest wait that still gives the median every frame it asks
+    # for), and at 6 "heard as itself" collapses 359 -> 337 because the
+    # median is thinner than it is written to be. So 7 is reachable and
+    # costs conviction; 9 costs nothing.
+    #
+    # **What this does NOT do is shorten the offset the player dials in with
+    # `K`.** A strike is stamped at its ONSET frame, so the collector's wait
+    # does not move it by a microsecond -- measured: 68 of 68 timestamps
+    # identical at 12, 9, 7 and 5. The app's own stamping latency is 26-32
+    # ms, measured by feeding plucks at known sample positions through the
+    # real path. What the shorter wait buys is that the evidence ARRIVES
+    # 35 ms sooner, against a late window that then sits on its 150 ms
+    # floor -- so a strike has about 17 ms more headroom before its note is
+    # swept, and the pitch it carries is marginally better.
+    COLLECT_FRAMES = 9
     # Median over the latest samples only — they are the most settled
     MEDIAN_LAST = 4
 

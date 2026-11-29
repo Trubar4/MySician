@@ -5628,8 +5628,14 @@ class TestTheGraceIsDerivedNotGuessed:
     number, so whether it did was not a question the app could answer.
 
     It is (COLLECT_FRAMES + 1) hops plus a frame now, which at 44.1 kHz and a
-    512 hop is 168 ms. The old 150 was close, and close by luck: at a 48 kHz
-    device the same constants give a different answer.
+    512 hop is 133 ms. The old 150 was close, and close by luck: at a 48 kHz
+    device the same constants give a different answer -- and it moved again
+    when `COLLECT_FRAMES` went from 12 to 9, which is exactly the constant
+    nobody would have thought to look at from here.
+
+    At 133 ms the pipeline term now sits UNDER the 150 ms floor, so the late
+    window is the floor and this number only decides how much headroom a
+    strike has before its note is swept.
     """
 
     def _screen(self, **audio):
@@ -5645,7 +5651,7 @@ class TestTheGraceIsDerivedNotGuessed:
         expected = ((OnsetPitchCollector.COLLECT_FRAMES + 1) * 512 / 44100
                     * 1000.0 + FRAME_BUDGET_MS)
         assert screen._strike_delay_ms() == pytest.approx(expected)
-        assert screen._strike_delay_ms() == pytest.approx(167.6, abs=0.5)
+        assert screen._strike_delay_ms() == pytest.approx(132.8, abs=0.5)
 
     def test_a_different_device_gets_a_different_answer(self):
         """A USB interface that only accepts 48 kHz in Windows shared mode is

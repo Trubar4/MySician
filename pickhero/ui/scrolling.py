@@ -348,7 +348,12 @@ AUTO_SYNC_MIN_SAMPLES = 8
 # HUD line now ask the report.
 
 
-# 60 FPS is a 16.7 ms budget for everything a frame does.
+# 60 FPS is a 16.7 ms budget for everything a frame does -- and also one
+# frame of the strike's journey from the capture thread to the matcher. The
+# 60 Hz budget rather than what the machine really managed: a grace period
+# that moved with the frame rate would make two runs of the same song
+# incomparable. Defined twice for a while, with the same value and two
+# comments, which is one answer with two owners.
 FRAME_BUDGET_MS = 1000.0 / 60.0
 
 # How far a gap between two pictures may sit from the usual one before it
@@ -405,12 +410,6 @@ TRACK_MENU_NOTE_H = 22
 #: last twenty are the ones near whatever the log is being read about, and the
 #: count and the worst move are printed whole.
 MAX_LOGGED_ANCHORS = 20
-
-#: One frame of the game loop, in the strike's journey from the capture
-#: thread to the matcher. The 60 Hz budget rather than what the machine
-#: really managed: a grace period that moved with the frame rate would make
-#: two runs of the same song incomparable.
-FRAME_BUDGET_MS = 1000.0 / 60.0
 
 #: The most the pipeline term of the late window may grow to. Measured on a
 #: real take: up to a 300 ms late window the furthest a strike ever reached
