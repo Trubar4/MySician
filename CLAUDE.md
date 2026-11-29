@@ -10393,3 +10393,85 @@ and What's Up is the four-chord loop whose windows read +9.9, −34.4, −6.2 an
   INDEPENDENT noise on each side, at every level from 0.3 to 1.5, the rate came back 1.050 either way. So the weights are asserted as a
   PROPERTY (`weight == di`) with the real-song numbers beside them in the module, and the test file says in as many words that a fixture
   cannot cover this one. Ten of the tests do fail on the sign, which is the fault a fixture CAN hold.
+
+## The Bar Lines Are Right And The Labelling Is Not
+
+The downbeat tracker and the DTW path were both built and measured and neither was reachable from the app. This is the wiring, and it is one
+new sync source (`Alt+S` → *track the recording's own bar lines*) plus the one thing that had to be decided before it could exist at all.
+
+**The tracker reports bar TIMES and says nothing about which bar each one is.** That labelling is translation-degenerate — a whole-bar index
+shift is absorbed by the fitted constant, so swept over k = −6..+6 the best fit lands on the search edge on all six songs here. Only musical
+content, or a person, can settle it. So a **coarse** map labels the tracked lines and the lines supply the precision, and the labelling is
+taken only where **two independent coarse maps agree** about it. That is the role the DTW path was built for and the only reason it is in the
+tree: it is five to twenty times coarser than the listening on the median and it is here to **disagree**, which is a different job from being
+right.
+
+**Measured end to end through `barsync.measure`, 36-70 s a song** (`tools/check_barsync.py --all`):
+
+| song | tracked / written | agree | head | first bad | |
+|---|---|---|---|---|---|
+| Thunder | 90 / 91 | **100 %** | 100 % | — | **90 bars labelled** |
+| Born To Be My Baby | 150 / 149 | 99 % | 100 % | bar 106 | **148** |
+| I'd Die For You | 147 / 147 | 98 % | 100 % | bar 111 | **147** |
+| Kid Rock | 193 / 194 | 87 % | **88 %** | **bar 3** | refused |
+| What's Up | 68 / 80 | 86 % | **88 %** | **bar 1** | refused |
+| Godsmack | 130 / 138 | **68 %** | 100 % | bar 26 | refused |
+
+**Three of the six are labelled with nothing asked of the player, and the three refusals are the three songs this file has already written up
+as hard** — Godsmack's staircase of wrong-chorus matches, and What's Up's four-chord loop whose windows read +9.9, −34.4, −6.2 and +21.1 s. So
+the consensus refuses what should be refused. It reproduces the agreement shares the two maps were compared at on their own, which is the
+control: nothing about the end-to-end run moved them.
+
+- **Both gates earn their place on that table.** Godsmack fails the share and passes the HEAD; Kid Rock and What's Up fail both. A share-only
+  rule would still refuse all three — and a head-only rule would label Godsmack off a listening known to be wrong there, which is the
+  expensive mistake, because the head is the anchor the whole labelling hangs off.
+- **`NEEDS_HAND` is 0.90 and the window is 0.88 to 0.98**, which is a plateau rather than a knife edge and is still six songs and no more.
+  Named as the first constant to re-measure if a song that should be labelled is refused, and `tools/check_barsync.py` is that instrument —
+  it exits non-zero if any of the six changes side.
+- **The labelling is per BAR, not one index shift**, and that is not a refinement: the tracker finds 68 bars where What's Up writes 80, 130
+  against Godsmack's 138 and 193 against Kid Rock's 194, so a single shift cannot hold across a song it dropped a bar in the middle of. Per
+  bar, a dropped bar costs that one bar its point and the map interpolates over it — Born To Be My Baby labels 148 of 149.
+- **Monotone anyway, by refusing a line that is not after the last one taken.** `SyncMap.song_at` interpolates over the points' recording
+  positions, so two bars claiming one line is not a map at all — and the listening really can answer backwards, which is the whole reason it
+  needs a second opinion.
+- **Half a bar is the tolerance, and it can only bite where the tracker left a GAP.** With a line per bar the nearest one is never further
+  than half a bar, because at exactly half it becomes the neighbour's. So that bound is the dropped-bar case generalised, not a threshold
+  anybody has to fit.
+- **The same spike repair the bar-map path makes**, for the same reason: one line where no drift could put it is a second of correction
+  spread over the music at `SyncMap`'s own rate clamp. Zero fired on all six songs, which is the control rather than a disappointment.
+- **A `made` map**, so `MADE_MIN_RATE`/`MADE_MAX_RATE` apply: a step in it is the recording really holding a bar longer, not a window that
+  matched the wrong chorus.
+
+**It is deliberately NOT part of `auto`.** `auto` runs by itself when a song opens, and this is 40-75 s of tracking plus a one-off 3.2 MB
+download of weights licensed for non-commercial use only. A default that spends either without being asked is the wrong default **whatever
+its accuracy** — and its accuracy is the best in the app: 12.5 ms against Songsterr's own 149-point map, where the listening reads 42 and the
+DTW path 91. Cached beside the tab, so it really is once per song: the second run of all six took **2.2 to 3.2 s each**.
+
+### Two kinds of per-bar map, and `made` could no longer tell them apart
+
+`mp3_sync_points` in the run log read `made (Songsterr's per-bar map)` off one bool — and both per-bar maps set it, while they are **seven
+times apart in accuracy**. So two logs reading `made` can be very different and nothing else could say which. `song_mp3_from` carries the
+producer, written by the same setter as the points (where a map came from is a property OF that map), and a map stored before this says
+**"which one was not recorded"** rather than guessing from the flag. It is a `song_*` dict, so the sidecar, the merge, `forget_song` and
+`rename_song` carry it without anybody writing the name down.
+
+### The countdown had to tick, and the thread cannot do it
+
+`_auto_sync_progress` was `(fraction, what)` and the tracker's forecast is only recalibrated when a **stage** ends — its last stage being one
+opaque Viterbi call of twenty-odd seconds. A number that stands still for twenty seconds is what a frozen app looks like, which is the
+complaint the forecast was built for in the first place. So the tuple carries the seconds left **and the wall clock they were said at**, and
+`_auto_sync_line` subtracts — floored at zero, because a forecast that has run out was low and "about 0 s left" is the honest thing to say
+about it. Zero seconds means **no forecast**, which is every other source: their tail is a second or two and a countdown there would be noise.
+
+### Three sentences that were computed and never said
+
+- **The bar lines being right while the labelling is not** is a state no other source has, and it is said per song, in the words that name
+  which half failed: *"the two disagree about the opening bars from bar 3"* against *"they agree about only 68 % of the bars"*. Both end by
+  saying the bar lines are KEPT, so another source costs seconds rather than another minute.
+- **The length to go looking for.** The `wrong_length` branch named the two lengths that do not fit and then said "try another tab" — which
+  is half the answer, since either side can be the one to replace. It names the target now: *"look for a recording of about 4:55, or a tab of
+  about 4:13"*, which is what a player compares against a running time in their own library. Thunder cost a whole session with a tab a
+  hundred seconds longer than the recording, and nothing on screen ever named the length that would have fitted.
+- **`NEEDS_HAND` had two owners for a day.** `tools/check_dtw.py` carried its own copy with a comment saying the labelling it protects "is not
+  built" — it is now, so the tool imports the app's. One answer to one question, in the one place where being wrong would mean the printed
+  number is not the one that decides.

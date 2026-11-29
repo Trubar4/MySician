@@ -263,6 +263,14 @@ class Config:
     # `syncmap.MADE_MIN_RATE`. Written by the same setter as the anchors,
     # so the two can never describe different measurements.
     song_mp3_made: dict = field(default_factory=dict)
+    # {song key: "listen" | "songsterr" | "downbeats"} -- WHICH measurement
+    # produced this song's anchors. `song_mp3_made` says how far a segment
+    # may bend and both per-bar maps answer it the same way; this says which
+    # of the two it was, and they are not interchangeable: measured against
+    # Songsterr's own 149-point map, the tracked downbeats land 12.5 ms away
+    # and Songsterr's own points 80 to 92. Two logs reading `made` can
+    # therefore be seven times apart and nothing else could say which.
+    song_mp3_from: dict = field(default_factory=dict)
     # Semitones this song is PLAYED away from how it is written, per song.
     # A tab in Drop C played on a Drop D guitar is +2: the same fret numbers,
     # a tone higher. The frets never move, so the picture is untouched -- what
@@ -557,7 +565,10 @@ class Config:
         return str(beside) if name and beside.exists() else stored
 
     #: What Ctrl+S does, in the order the settings screen walks them.
-    SYNC_SOURCES = ("auto", "listen", "songsterr", "hand")
+    #: "downbeats" is deliberately NOT part of "auto": it is 40-75 s of
+    #: tracking plus a one-off 3.2 MB download of non-commercial weights, and
+    #: "auto" runs by itself when a song opens.
+    SYNC_SOURCES = ("auto", "listen", "songsterr", "downbeats", "hand")
 
     def sync_source_for(self, song_key: str) -> str:
         """Which measurement this song's sync comes from."""
@@ -625,9 +636,19 @@ class Config:
         """Whether this song's anchors came from a per-bar map."""
         return bool(song_key) and bool(self.song_mp3_made.get(song_key))
 
+    def mp3_map_from(self, song_key: str) -> str:
+        """Which measurement produced this song's anchors, or "" if unknown.
+
+        Empty for every map stored before this was written down, which is
+        most of them -- so a reader has to say "unknown" rather than guess
+        from `made`, since both per-bar maps set that.
+        """
+        return str(self.song_mp3_from.get(song_key, "") or "")
+
     def set_mp3_anchors_for(self, song_key: str,
                             points: list[tuple[float, float]],
-                            made: bool = False) -> None:
+                            made: bool = False,
+                            source: str = "") -> None:
         """Store them, or forget the song when there are none left.
 
         `made` travels with the points through this one setter rather than
@@ -648,6 +669,13 @@ class Config:
             self.song_mp3_made[song_key] = True
         else:
             self.song_mp3_made.pop(song_key, None)
+        # Through the same setter and for the same reason: which measurement
+        # a map came from is a property OF that map, and set apart it would
+        # outlive the points it describes.
+        if points and source:
+            self.song_mp3_from[song_key] = str(source)
+        else:
+            self.song_mp3_from.pop(song_key, None)
         # A correction describes a residual of the map that was there when
         # it was set, so a NEW map invalidates it -- the same argument the
         # nudge already loses on this path, and for the same reason: the

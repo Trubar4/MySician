@@ -607,6 +607,7 @@ SYNC_SOURCE_WORDS = {
     "auto": "Songsterr's bar map, then listen if it does not fit",
     "listen": "listen only",
     "songsterr": "Songsterr's bar map only",
+    "downbeats": "track the recording's own bar lines (slow, once per song)",
     "hand": "by hand only — Ctrl+S does nothing",
 }
 # How many tunings the one-line strip offers, and how far either side of the
@@ -1065,6 +1066,20 @@ def _offset_text(ms: float) -> str:
     return f"{sign}{int(size // 60_000)}:{size % 60_000 / 1000:04.1f} min"
 
 
+def _countdown_text(seconds: float) -> str:
+    """How long a measurement has left, in the unit it is read in.
+
+    Seconds under a minute, because "0:43" for a wait of that size is more
+    digits than information. Minutes and seconds above it, because "75 s" is
+    a number a player has to convert before it means anything -- and the
+    downbeat tracker's whole run is 40 to 75 seconds, which straddles that.
+    """
+    seconds = max(0.0, float(seconds))
+    if seconds < 60.0:
+        return f"{seconds:.0f} s"
+    return f"{int(seconds // 60)}:{int(seconds % 60):02d}"
+
+
 #: The chord ladder Shift+C walks. Nothing, the blocks that say which notes
 #: are one grip, and the grip cards on top of them.
 CHORD_OFF, CHORD_BLOCKS, CHORD_CARDS = 0, 1, 2
@@ -1457,7 +1472,14 @@ class PlayingScreen:
         # song is a couple of seconds of arithmetic, and seconds in the game
         # loop is a frozen app -- a bill this project has paid three times.
         self._auto_sync_thread: threading.Thread | None = None
-        self._auto_sync_progress: tuple[float, str] = (0.0, "")
+        # (fraction, what, seconds left, when that was said). The clock is
+        # stored with it so the line can TICK: the downbeat tracker's last
+        # stage is one opaque call of twenty-odd seconds, and a number that
+        # stands still through it is what a frozen app looks like. Zero
+        # seconds means "no forecast", which is every other source -- their
+        # tail is a second or two and a countdown would be noise.
+        self._auto_sync_progress: tuple[float, str, float, float] = (
+            0.0, "", 0.0, 0.0)
         self._auto_sync_result: tuple | None = None
         # The engraved page view. Asked for on one frame and started on the
         # next, so the "engraving..." line is really on screen before the
@@ -8224,8 +8246,7 @@ class PlayingScreen:
         # with the same point count can follow the recording very
         # differently -- and nothing else in the log could say which.
         fh.write(f"mp3_sync_points\t{len(anchors)}\t"
-                 + ("made (Songsterr's per-bar map)" if sync.made
-                    else "found by listening") + "\t"
+                 + self._sync_map_words(sync) + "\t"
                  + " ".join(f"{at / 1000:.0f}s:{off:+.0f}ms"
                             for at, off in anchors) + "\n")
         # One rate per gap between points. Two numbers pulling in OPPOSITE
@@ -10372,14 +10393,44 @@ class PlayingScreen:
             self._say("This song is set to use Songsterr, but no bar map is "
                       "here — copy a link and press Ctrl+U")
             return
+        if source == "downbeats":
+            # Said BEFORE the thread starts, because neither of these is a
+            # measurement failing: one is a package that is not installed
+            # and the other is a download nobody was told about, which is
+            # indistinguishable from a hang.
+            from pickhero.audio import downbeats
+            missing = downbeats.available()
+            if missing:
+                self._say(f"Cannot track the bar lines — {missing}")
+                return
+            if not downbeats.weights_cached():
+                self._say("Fetching 3.2 MB of beat-tracking weights, once "
+                          "for this machine…")
 
-        def report(fraction: float, what: str) -> bool:
-            self._auto_sync_progress = (fraction, what)
+        def report(fraction: float, what: str, left: float = 0.0) -> bool:
+            # The wall clock goes with it so the LINE can tick between
+            # reports: the tracker's last stage says nothing for twenty-odd
+            # seconds, and `left` defaults to 0 for every source that has no
+            # forecast at all.
+            self._auto_sync_progress = (fraction, what, left,
+                                        time.perf_counter())
             return self._auto_sync_thread is not None
 
         def work() -> None:
             from pickhero.audio import autosync
             try:
+                if source == "downbeats":
+                    # Chosen by the player, so it is the only thing tried.
+                    # It is the FINEST measurement here -- 12.5 ms against
+                    # Songsterr's own bar map, where the listening reads 42
+                    # and the DTW path 91 -- and the slowest by a factor of
+                    # fifty, which is why it is never reached by `auto`.
+                    from pickhero.audio import barsync
+                    found = barsync.measure(
+                        self._whole_song_timeline(), path,
+                        tab_path=self._song_path or None, progress=report)
+                    self._auto_sync_result = ("ok", found["points"], found)
+                    return
                 if source == "songsterr":
                     # Asked for by name (Alt+S). The listening is finer where
                     # it works -- 8 to 16 ms against 80 to 92 on the player's
@@ -10436,8 +10487,10 @@ class PlayingScreen:
                 self._auto_sync_result = (
                     "error", f"{type(exc).__name__}: {exc}", None)
 
-        self._auto_sync_progress = (0.0, "reading the recording")
-        first = ("the bar map" if source == "songsterr"
+        self._auto_sync_progress = (0.0, "reading the recording", 0.0,
+                                    time.perf_counter())
+        first = ("the recording's bar lines" if source == "downbeats"
+                 else "the bar map" if source == "songsterr"
                  or (source == "auto" and self._bar_map_available())
                  else "the recording")
         self._sync_lines = [f"SYNC   reading {first}…"]
@@ -10482,9 +10535,16 @@ class PlayingScreen:
         # WHICH measurement these came from travels with them: a step in a
         # per-bar map is music and may bend the map as far as it has to, a
         # step in a searched one is a window that matched the wrong chorus.
+        # A per-bar map, whichever of the two produced it: one point per
+        # bar, written down or tracked rather than searched for, so a step in
+        # it is the recording really holding a bar longer and the map may
+        # bend as far as it has to. A searched point's step is a window that
+        # matched the wrong chorus, which is what the tight clamp is for.
+        from_what = str(report.get("source") or "")
         setter(self._song_key, points,
-               **({"made": True} if report.get("source") == "songsterr"
-                  else {}))
+               **({"made": True} if from_what in ("songsterr", "downbeats")
+                  else {}),
+               **({"source": from_what} if from_what else {}))
         rate_setter = getattr(self._config, "set_mp3_rate_for", None)
         if rate_setter is not None:
             rate_setter(self._song_key, 1.0)
@@ -10793,6 +10853,8 @@ class PlayingScreen:
         # player looking for a better recording over a broken link.
         if report.get("source") == "songsterr":
             return self._songsterr_report_lines(points, report)
+        if report.get("source") == "downbeats":
+            return self._downbeat_report_lines(points, report)
         if report.get("wrong_length"):
             said = self._tempo_gap_sentence(report, bars_match=False)
             if said:
@@ -10820,14 +10882,23 @@ class PlayingScreen:
             # rather than "place a point". The player spent a session on
             # Thunder's sync with a tab a hundred seconds longer than the
             # recording, and nothing on screen ever compared the two numbers.
+            # The LENGTH to go looking for, not only the two that do not
+            # fit. Both halves can be the one to replace -- a tab of the
+            # wrong arrangement or a rip of the wrong edit -- and in either
+            # case the actionable number is "about this long", which is what
+            # a player compares against a running time on YouTube or in
+            # their own library. Thunder cost a whole session with a tab a
+            # hundred seconds longer than the recording, and nothing on
+            # screen ever named the length that would have fitted.
             return [
                 f"SYNC   this tab is "
                 f"{format_time(report['tab_s'] * 1000)} long and the "
                 f"recording is {format_time(report['recording_s'] * 1000)} — "
                 f"{report['length_gap'] * 100:.0f} % apart",
-                "SYNC   they are not the same transcription, and no sync can "
-                "bridge that. Nothing was stored — try another tab of this "
-                "song",
+                f"SYNC   they are not the same transcription, and no sync "
+                f"can bridge that. Nothing was stored — look for a recording "
+                f"of about {format_time(report['tab_s'] * 1000)}, or a tab "
+                f"of about {format_time(report['recording_s'] * 1000)}",
             ]
         if not report["readable"] or len(points) < 2:
             why = (f"{report['usable']} of {report['windows']} windows agreed"
@@ -11090,6 +11161,92 @@ class PlayingScreen:
         said = self._tempo_gap_sentence(report, bars_match=bool(same))
         return [f"SYNC   {said}"] if said else []
 
+    def _downbeat_report_lines(self, points, report) -> list[str]:
+        """What tracking the recording's own bar lines did.
+
+        Said as its own answer, never as the listening's: it is the finest
+        measurement in the app -- 12.5 ms against Songsterr's own map, where
+        the listening reads 42 and the DTW path 91 -- and the only one that
+        can be refused for a reason that has nothing to do with the
+        recording, which is that nobody could say which bar is which.
+        """
+        from pickhero.audio import barsync
+        tracked = report.get("tracked_bars") or 0
+        if tracked < 2:
+            return ["SYNC   could not find the bar lines in this recording — "
+                    f"{tracked} tracked",
+                    "SYNC   nothing was stored. Alt+S picks another source"]
+        heard = report.get("listening") or {}
+        base = (f"SYNC   {tracked} bar lines tracked, this tab writes "
+                f"{report['measures']}")
+        if not report.get("agree") and len(heard.get("points") or []) < 2:
+            # The tracker worked and there is nothing to LABEL it with. The
+            # bar lines are cached beside the tab either way, which is the
+            # expensive half of the run.
+            return self._key_gap_lines(report) + [
+                base,
+                f"SYNC   but nothing could say which tracked line is bar 1 — "
+                f"the listening kept {heard.get('usable', 0)} of "
+                f"{heard.get('windows', 0)} windows, so there is no second "
+                f"opinion to agree with",
+                "SYNC   nothing was stored. The bar lines are kept, so "
+                "another source costs seconds — Alt+S"]
+        share = f"{report['agree'] * 100:.0f} %"
+        if report.get("needs_hand"):
+            # PER SONG, and in the words that say which half failed. The
+            # head is the anchor the whole labelling hangs off; the share is
+            # how much of the song rests on one opinion. Godsmack's opening
+            # agrees perfectly and its later bars do not, What's Up disagrees
+            # from bar 1, and those are different sentences.
+            bad = report.get("first_bad", -1)
+            # Two sentences, because they are two states and "from bar 26"
+            # is a lie about the second: the disagreement is FIRST there, not
+            # from there onward. The head one really is from that bar, since
+            # a wrong anchor carries through everything after it.
+            if (report.get("head_agree") or 0.0) < 1.0:
+                opening = ("the two disagree about the opening bars"
+                           + (f", from bar {bad + 1}" if bad >= 0 else ""))
+            else:
+                opening = (f"they agree about only {share} of the bars"
+                           + (f", the first disagreement at bar {bad + 1}"
+                              if bad >= 0 else ""))
+            return self._key_gap_lines(report) + [
+                base,
+                f"SYNC   the bar lines are right and the LABELLING is not: "
+                f"{opening}, so which tracked line is bar 1 of THIS "
+                f"song has to be said by hand",
+                "SYNC   nothing was stored. The bar lines are kept, so "
+                "another source costs seconds — Alt+S for the listening or "
+                "Songsterr's bar map, Shift+N/M and Shift+S by hand"]
+        lines = self._key_gap_lines(report)
+        dropped = report.get("spikes") or 0
+        refused = (f", {dropped} refused (no drift could put them there)"
+                   if dropped else "")
+        covered = report.get("covered")
+        span = (f", {format_time(covered[0] * 1000)}–"
+                f"{format_time(covered[1] * 1000)} of "
+                f"{format_time(report.get('song_s', 0) * 1000)} covered"
+                if covered else "")
+        lines.append(
+            f"SYNC   found by tracking the recording — {report['labelled']} "
+            f"of {report['measures']} bars labelled{refused}{span}")
+        lines.append(
+            f"SYNC   the listening and the DTW path agree about {share} of "
+            f"them, which is what says the labelling is right"
+            + (" (cached, so this was seconds)"
+               if report.get("from_cache") else ""))
+        # The same caveat the other two sources carry: a map cannot repair a
+        # written tempo, and outside its coverage it extrapolates.
+        said = self._tempo_gap_sentence(report, bars_match=False)
+        if said:
+            lines.append(f"SYNC   {said}")
+        if report["labelled"] < report["measures"] * barsync.NEEDS_HAND:
+            lines.append(
+                "SYNC   the bars with no line of their own are interpolated "
+                "over — the tracker finds fewer bars than a tab writes when "
+                "the music stops")
+        return lines
+
     def _songsterr_report_lines(self, points, report) -> list[str]:
         """What Songsterr's bar map did, said as its own answer.
 
@@ -11156,11 +11313,26 @@ class PlayingScreen:
         ]
 
     def _auto_sync_line(self) -> str:
-        """What the panel says while the listening is running."""
+        """What the panel says while the measurement is running.
+
+        The countdown is TICKED here rather than reported from the thread.
+        The downbeat tracker's forecast is recalibrated as its stages finish,
+        so it is only said when a stage ends -- and its last stage is one
+        opaque Viterbi call of twenty-odd seconds. A number that stands still
+        for twenty seconds is indistinguishable from a hang, which is the
+        complaint that produced the forecast in the first place.
+        """
         if self._auto_sync_thread is None:
             return ""
-        fraction, what = self._auto_sync_progress
-        return f"SYNC   {what}… {fraction * 100:.0f} %"
+        fraction, what, left, at = self._auto_sync_progress
+        line = f"SYNC   {what}… {fraction * 100:.0f} %"
+        if left <= 0.0 or at <= 0.0:
+            return line
+        # Floored at zero rather than going negative: a forecast that has run
+        # out is a forecast that was low, and "about 0 s left" is the honest
+        # thing to say about it.
+        rest = max(0.0, left - (time.perf_counter() - at))
+        return f"{line} — about {_countdown_text(rest)} left"
 
     def _set_sync_point(self) -> None:
         """Remember that the recording is right HERE, on top of the map.
@@ -11334,6 +11506,28 @@ class PlayingScreen:
         if not fixes:
             return "none"
         return f"{len(fixes)} by ear"
+
+    def _sync_map_words(self, sync) -> str:
+        """Which measurement is under this song, for the run log.
+
+        `SyncMap.made` decides how far a segment may bend and BOTH per-bar
+        maps set it, so it can no longer say which one was used -- and the
+        two are seven times apart in accuracy, measured against Songsterr's
+        own map (tracked downbeats 12.5 ms, Songsterr's own points 80-92).
+        A map stored before this was written down says so rather than
+        guessing from the flag.
+        """
+        getter = getattr(self._config, "mp3_map_from", None)
+        words = {
+            "listen": "found by listening",
+            "songsterr": "made (Songsterr's per-bar map)",
+            "downbeats": "made (the recording's own tracked bar lines)",
+        }
+        named = words.get(getter(self._song_key) if getter else "", "")
+        if named:
+            return named
+        return ("made (a per-bar map, which one was not recorded)"
+                if sync.made else "found by listening")
 
     def _describe_sync(self, replaced: int = 0) -> None:
         """The two layers and what they add up to, kept on screen.

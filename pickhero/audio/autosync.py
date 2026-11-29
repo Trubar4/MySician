@@ -1087,7 +1087,7 @@ def _same_map(a: Sequence[float], b: Sequence[float]) -> bool:
     return all(abs(x - y) <= limit for x, y in zip(a, b))
 
 
-def _without_spikes(points: list[tuple[float, float]]
+def without_spikes(points: list[tuple[float, float]]
                     ) -> list[tuple[float, float]]:
     """The map minus the bar lines no drift could put where they are.
 
@@ -1289,7 +1289,7 @@ def _fit_one(base: dict, bar_starts, bar_times, rows, tolerance_ms,
     raw = [(float(start),
             start - (time + constant + residual_at(time, xs, ys)) * 1000.0)
            for start, time in zip(bar_starts, bar_times)]
-    kept = _without_spikes(raw)
+    kept = without_spikes(raw)
     report["spikes"] = len(raw) - len(kept)
     report["points"] = [(round(a, 1), round(b, 1))
                         for a, b in simplify(kept, tolerance_ms)]

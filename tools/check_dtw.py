@@ -31,18 +31,12 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pickhero.audio import autosync, dtw                      # noqa: E402
+from pickhero.audio.barsync import NEEDS_HAND                 # noqa: E402
 from pickhero.audio.syncmap import SyncMap                    # noqa: E402
 
-# How much of the song the two maps have to agree about before the labelling
-# of the LATER bars can be taken from either of them. Reasoned rather than
-# fitted, and there is nothing yet to fit it against: the labelling it
-# protects is not built. Measured on the six songs here the shares are 100,
-# 99, 98, 88, 87 and 67 %, so anything from about 0.7 to 0.95 separates the
-# same songs -- which is a plateau rather than a knife edge, and the reason
-# this is a printed number beside the verdict rather than only a verdict.
-# What really decides is `head_agree`, because the opening bars are what an
-# anchor rests on.
-NEEDS_HAND = 0.90
+# NEEDS_HAND is the app's own, not a copy: the labelling this tool predicts
+# is built now, so a second number here would be a second answer to one
+# question -- and the one that decides would not be the one that is printed.
 
 
 def _recording_for(tab: Path) -> Path | None:

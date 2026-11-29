@@ -496,13 +496,19 @@ class TestTheChoiceIsThePlayersNotTheApps:
         screen.handle_event(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_s, mod=pygame.KMOD_LCTRL))
 
-    def test_alt_s_walks_the_four_answers(self, tmp_path, monkeypatch):
+    def test_alt_s_walks_every_answer_and_comes_back(self, tmp_path,
+                                                      monkeypatch):
+        """Read off `Config.SYNC_SOURCES` rather than written out, because
+        the list has grown once -- the tracked bar lines -- and a test that
+        names the four it had then is a test that fails for being right."""
+        from pickhero.config import Config
         screen = self._screen(tmp_path, monkeypatch)
+        order = list(Config.SYNC_SOURCES)
         seen = [screen._sync_source()]
-        for _ in range(4):
+        for _ in range(len(order)):
             self._alt_s(screen)
             seen.append(screen._sync_source())
-        assert seen == ["auto", "listen", "songsterr", "hand", "auto"]
+        assert seen == order + [order[0]]
 
     def test_and_says_which_one_it_landed_on(self, tmp_path, monkeypatch):
         screen = self._screen(tmp_path, monkeypatch)
@@ -1448,11 +1454,11 @@ class TestABarLineNoDriftCouldPutThere:
 
     def test_a_smooth_map_loses_nothing(self):
         pts = self._map()
-        assert autosync._without_spikes(pts) == pts
+        assert autosync.without_spikes(pts) == pts
 
     def test_the_video_start_goes(self):
         pts = self._map(first=-1091.0)
-        kept = autosync._without_spikes(pts)
+        kept = autosync.without_spikes(pts)
         assert len(kept) == len(pts) - 1
         assert kept[0][0] == pytest.approx(2926.8)
 
@@ -1461,13 +1467,13 @@ class TestABarLineNoDriftCouldPutThere:
         also fails while bar 0 is still in -- and passes the moment it is
         gone. Worst first, then measured again."""
         pts = self._map(first=-1091.0)
-        kept = autosync._without_spikes(pts)
+        kept = autosync.without_spikes(pts)
         assert [p[0] for p in kept] == [p[0] for p in pts[1:]]
 
     def test_a_spike_in_the_middle_goes_too(self):
         pts = self._map()
         pts[7] = (pts[7][0], pts[7][1] + 900.0)
-        kept = autosync._without_spikes(pts)
+        kept = autosync.without_spikes(pts)
         assert len(kept) == len(pts) - 1
         assert all(p[0] != pts[7][0] for p in kept)
 
@@ -1476,11 +1482,11 @@ class TestABarLineNoDriftCouldPutThere:
         picture and sound still read as one event is never refused."""
         pts = self._map()
         pts[7] = (pts[7][0], pts[7][1] + 80.0)
-        assert autosync._without_spikes(pts) == pts
+        assert autosync.without_spikes(pts) == pts
 
     def test_it_never_eats_a_short_map(self):
         pts = [(0.0, 0.0), (1000.0, 900.0), (2000.0, 0.0)]
-        assert len(autosync._without_spikes(pts)) == 3
+        assert len(autosync.without_spikes(pts)) == 3
 
     def test_the_fit_counts_what_it_dropped(self, monkeypatch):
         report = TestFittingItToARecording()._aligned(

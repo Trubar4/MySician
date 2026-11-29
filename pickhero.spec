@@ -120,6 +120,8 @@ a = Analysis(
         # pickhero module that is only ever imported inside a function is
         # not named here.
         "pickhero.audio.autosync",
+        "pickhero.audio.barsync",
+        "pickhero.audio.downbeats",
         "pickhero.build_info",
         "pickhero.recommendations",
         "pickhero.tabs.merge",

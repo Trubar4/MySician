@@ -86,3 +86,6 @@ tools/ffmpeg.exe
 *.songsterr.json
 *.mysician.json
 *.runs.json
+# ... and the bar lines tracked off the recording. Forty seconds of
+# arithmetic about somebody's own audio file, cached so it is once per song.
+*.downbeats.json
