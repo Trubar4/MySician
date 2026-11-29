@@ -10475,3 +10475,20 @@ about it. Zero seconds means **no forecast**, which is every other source: their
 - **`NEEDS_HAND` had two owners for a day.** `tools/check_dtw.py` carried its own copy with a comment saying the labelling it protects "is not
   built" — it is now, so the tool imports the app's. One answer to one question, in the one place where being wrong would mean the printed
   number is not the one that decides.
+
+### The EXE Would Have Shipped Without The Tracker
+
+`tests/test_spec.py` exists because *"a file that only runs on the build machine is a file that is only tested there"* — and its lazy-import
+rule read `pickhero.*` and nothing else. `madmom_infer` is reached only inside `downbeats.track`, so PyInstaller's static graph never sees it
+and every .exe would have answered **"the beat tracker is not installed — run: pip install madmom-infer"**, which inside a frozen build is
+advice nobody can act on. **Fourth instance of that exact fault**, after ffmpeg, the merge tool in `tools/` and the songs folder.
+
+- **The rule is extended to the class rather than the instance**: every top-level package imported only inside a function, minus the stdlib
+  (`sys.stdlib_module_names`, so excluded by construction rather than by a list) and minus `pickhero` itself. What is left is exactly the five
+  third-party lazy imports — `certifi`, `verovio`, `resvg_py`, `yt_dlp` and `madmom_infer` — and only the last was missing. It fails on the
+  spec as it was, and `test_and_there_really_are_some_to_find` is there because without it the rule passes by finding nothing.
+- **And it is worse than ffmpeg, which is why the sentence had to change too.** `youtube.missing()` can tell a player to drop `ffmpeg.exe`
+  beside `MySician.exe`, because that is a program to run. This is a Python package inside the bundle: there is nothing to drop. So the frozen
+  answer names the build and the way round it — *"this build was made without the beat tracker — Alt+S picks another sync source"* — and a
+  test asserts neither sentence carries a placeholder, because the fluidsynth advice named `<soundfont>.sf2` once and the player ran it
+  verbatim, as anybody would.

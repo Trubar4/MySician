@@ -551,3 +551,42 @@ class TestTheStoredMapSaysWhichMeasurementMadeIt:
         from pickhero.config import Config
         from pickhero.tabs.sidecar import song_fields
         assert "song_mp3_from" in song_fields(Config())
+
+
+class TestTheRefusalIsActionableInABuiltExe:
+    """`pip install` inside a frozen build is advice nobody can act on --
+    the fault "ffmpeg was not found" shipped once already. And unlike
+    ffmpeg there is no file to drop beside the executable, because this is a
+    Python package rather than a program to run, so the frozen sentence has
+    to name the BUILD and the way round it instead."""
+
+    def _refused(self, monkeypatch, frozen):
+        import builtins
+        from pickhero.audio import downbeats
+        real = builtins.__import__
+
+        def no_madmom(name, *a, **k):
+            if name.startswith("madmom_infer"):
+                raise ModuleNotFoundError(name)
+            return real(name, *a, **k)
+
+        monkeypatch.setattr(builtins, "__import__", no_madmom)
+        monkeypatch.setattr(downbeats.sys, "frozen", frozen, raising=False)
+        return downbeats.available()
+
+    def test_a_checkout_is_told_to_install_it(self, monkeypatch):
+        said = self._refused(monkeypatch, False)
+        assert "pip install madmom-infer" in said
+
+    def test_an_exe_is_not(self, monkeypatch):
+        said = self._refused(monkeypatch, True)
+        assert "pip install" not in said
+        assert "made without the beat tracker" in said
+        assert "Alt+S" in said
+
+    def test_and_neither_sentence_has_a_placeholder_in_it(self, monkeypatch):
+        """The fluidsynth advice named `<soundfont>.sf2` and the player ran
+        that verbatim, as anybody would."""
+        for frozen in (False, True):
+            said = self._refused(monkeypatch, frozen)
+            assert "<" not in said and ">" not in said

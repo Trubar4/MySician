@@ -100,6 +100,15 @@ a = Analysis(
         # static import graph reaches it.
         "verovio",
         "resvg_py",
+        # The downbeat tracker behind the per-bar sync map. Its own imports
+        # are lazy too (`madmom_infer.features.downbeats` is reached inside
+        # `track`), so the submodules are named as well -- and unlike ffmpeg
+        # there is nothing a player can drop beside the .exe to repair a
+        # build that shipped without it.
+        "madmom_infer",
+        "madmom_infer.models",
+        "madmom_infer.features.downbeats",
+        "scipy.signal",
         "pickhero.played",
         "pickhero.audio.take",
         "pickhero.audio.softsynth",

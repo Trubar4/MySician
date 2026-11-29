@@ -11,6 +11,7 @@ reads at module level is bound before the line that reads it.
 """
 
 import ast
+import sys
 import builtins
 from pathlib import Path
 
@@ -103,15 +104,36 @@ class TestEveryLazyImportIsNamed:
                     for alias in node.names:
                         if alias.name.startswith("pickhero"):
                             self._add(alias.name)
+                        else:
+                            self._add(alias.name.split(".")[0])
 
                 def visit_ImportFrom(self, node):
                     if node.module and node.module.startswith("pickhero"):
                         self._add(node.module)
                         for alias in node.names:
                             self._add(f"{node.module}.{alias.name}")
+                    elif node.module and node.level == 0:
+                        self._add(node.module.split(".")[0])
 
             Walk().visit(tree)
         return top, lazy
+
+    def _outside(self):
+        """Top-level packages that are NOT this app's and not the stdlib.
+
+        The same class of fault one layer out, and the live instance was the
+        beat tracker: `madmom_infer` is reached only inside `downbeats.track`,
+        so PyInstaller's static graph never sees it and an .exe would ship
+        without it -- where, unlike ffmpeg, there is no file a player can
+        drop beside the executable to repair that. The stdlib is excluded by
+        construction rather than by a list, and so is `pickhero` itself, so
+        what is left is exactly the third-party half.
+        """
+        top, lazy = self._imports()
+        return sorted(name for name in lazy - top
+                      if name != "pickhero"
+                      and "." not in name
+                      and name not in sys.stdlib_module_names)
 
     def _is_module(self, name):
         """A module rather than a name imported FROM one."""
@@ -128,6 +150,21 @@ class TestEveryLazyImportIsNamed:
         assert not missing, (
             "imported only inside a function and not in pickhero.spec: "
             + ", ".join(missing))
+
+    def test_nor_is_a_package_that_is_not_ours(self):
+        spec = (ROOT / "pickhero.spec").read_text(encoding="utf-8")
+        missing = [name for name in self._outside()
+                   if f'"{name}"' not in spec]
+        assert not missing, (
+            "third-party package imported only inside a function and not in "
+            "pickhero.spec: " + ", ".join(missing))
+
+    def test_and_there_really_are_some_to_find(self):
+        """Without this the rule above passes by finding nothing, which is
+        what it is there to prevent."""
+        found = self._outside()
+        assert len(found) >= 4, found
+        assert "madmom_infer" in found
 
 
 # ── The release workflow ────────────────────────────────────────────────────

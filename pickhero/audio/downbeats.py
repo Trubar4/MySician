@@ -44,6 +44,7 @@ written down here rather than left in a licence file nobody opens.
 from __future__ import annotations
 
 import json
+import sys
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -254,11 +255,23 @@ def forecast_s(audio_s: float, resample: bool = False,
 
 
 def available() -> str:
-    """Empty if the tracker can run, else one sentence saying why not."""
+    """Empty if the tracker can run, else one sentence saying why not.
+
+    The sentence differs between a checkout and the .exe, and that is not
+    cosmetic: `pip install` inside a frozen build is advice nobody can act
+    on, which is the fault "ffmpeg was not found" shipped once already --
+    and unlike ffmpeg there is no file to drop beside the executable, because
+    this is a Python package rather than a program to run. So the frozen
+    answer names the build and the way round it.
+    """
     try:
         import madmom_infer  # noqa: F401
     except Exception as exc:  # pragma: no cover - depends on the install
-        return (f"the beat tracker is not installed ({type(exc).__name__}) "
+        why = type(exc).__name__
+        if getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"):
+            return (f"this build was made without the beat tracker ({why}) "
+                    "-- Alt+S picks another sync source")
+        return (f"the beat tracker is not installed ({why}) "
                 "-- run: pip install madmom-infer")
     return ""
 
