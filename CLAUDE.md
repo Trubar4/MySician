@@ -10492,3 +10492,10 @@ advice nobody can act on. **Fourth instance of that exact fault**, after ffmpeg,
   answer names the build and the way round it — *"this build was made without the beat tracker — Alt+S picks another sync source"* — and a
   test asserts neither sentence carries a placeholder, because the fluidsynth advice named `<soundfont>.sf2` once and the player ran it
   verbatim, as anybody would.
+- **The scipy subpackages are read off its source, not guessed.** The first version of the spec entry named `scipy.signal`, which
+  `madmom_infer` does not use at all: it reaches `scipy.ndimage` in the spectrogram, `scipy.fft` in the STFT and `scipy.special` for the
+  network's sigmoid.
+- **And the SIZE is an open question rather than a decision taken quietly.** scipy is **97 MB installed** against a 43 MB .exe, so bundling
+  the tracker plausibly adds 25-45 MB for a source that is opt-in per song. The precedent cuts the other way: ffmpeg's 37 MB was taken OUT
+  for a feature that does not currently work. This one works, and the frozen sentence above is already the graceful answer if the bundle is
+  judged too expensive — the .exe would simply offer the other three sources.

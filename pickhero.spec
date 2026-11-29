@@ -108,7 +108,14 @@ a = Analysis(
         "madmom_infer",
         "madmom_infer.models",
         "madmom_infer.features.downbeats",
-        "scipy.signal",
+        # The three scipy subpackages it really reaches, read off its own
+        # source rather than guessed -- the first version of this named
+        # `scipy.signal`, which it does not use at all. `scipy.ndimage` is
+        # in the spectrogram, `scipy.fft` in the STFT and `scipy.special`
+        # in the network's sigmoid.
+        "scipy.ndimage",
+        "scipy.fft",
+        "scipy.special",
         "pickhero.played",
         "pickhero.audio.take",
         "pickhero.audio.softsynth",
