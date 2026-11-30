@@ -100,6 +100,154 @@ class _AudioRing:
         return out
 
 
+# A strike is stamped at the HOP where aubio's onset fired, and that hop is
+# not a fixed distance after the physical attack: measured on the reference
+# takes and on two play-along sittings, through the real audio path, against
+# the attack the waveform itself shows,
+#
+#   single notes   +41 ms   (11 takes, +27 to +51)
+#   chords         +11 ms   ( 6 takes, -12 to +15)
+#
+# and on other gear a year later, +43 / +47 ms against +14 / +20 / +20. Nine
+# chord takes against thirteen single-note takes with NO overlap at all. A
+# strum is a broadband transient, so at `onset_threshold` 0.05 the spectral
+# flux clears the threshold on the FIRST hop where a single note needs three
+# more -- 1 hop against 3.5, at 11.6 ms a hop.
+#
+# That is 24-34 ms of the 51 ms by which this player's chord strikes lead his
+# single notes in a real song, and it is the detector rather than the hand.
+# So the stamp is normalised: the attack start is found in the ring buffer and
+# the strike is stamped `STAMP_LATENCY_MS` after it, whatever kind of strike
+# it was.
+#
+# **Normalised to the single-note value, not to zero.** The timing report only
+# ever measures single notes (a strum comes back subharmonic and
+# `_times_its_own_strike` refuses it), so every `K` offset and every stored
+# `audio_latency_offset_ms` on every machine was fitted against that
+# population. Stamping at the attack itself would move all of them by 40 ms
+# and invalidate a calibration this app asks the player to do by hand.
+# Stamping every strike where a single note already sat moves nothing that
+# was ever calibrated and closes the gap from the other side.
+ATTACK_LOOKBACK_MS = 60.0
+ATTACK_ENV_HOP_MS = 1.0
+# Swept on the same takes, as the gap left against the two references and the
+# share of attacks that could be read at all:
+#
+#   1 ms  -12.1 / -9.0   94 %      3 ms   -9.8 / -9.3   81 %
+#   2 ms   -8.9 / -0.7   79 %      4 ms  -13.4 / -9.3   80 %
+#
+# A short window keeps the attack's own edge; a long one smears it, and the
+# foot is then read partway up the rise and the contrast check throws it away.
+ATTACK_ENV_WIN_MS = 2.0
+# How far over the quietest point of the lookback the signal has to have
+# climbed before it counts as having left the foot. Swept on the takes
+# `tools/check_stamp.py` reads, as the gap left between the two populations
+# against its two references -- which disagree, and the disagreement is the
+# finding: a strum's strings arrive over tens of milliseconds, so a fraction
+# of its peak is reached far earlier in that ramp than a fixed number of dB
+# over the floor, and there is no one instant to call its attack.
+#
+#          rel5   abs12   attacks read
+#   6 dB   -9.2   -11.1   87 %
+#   8 dB  -11.9    -2.7   85 %
+#  10 dB  -11.6    -0.8   82 %
+#  12 dB   -8.9    -0.7   79 %
+#  15 dB   -8.7    -1.3   74 %
+#  20 dB   -9.4   -11.6   64 %
+#
+# against -23.2 and -26.5 on the onset hop. 10 to 15 dB is a plateau on both
+# references and 12 is where the share of readable attacks is still high in
+# it.
+ATTACK_FOOT_DB = 12.0
+# Audio needed after the onset hop before the attack can be read at all. A
+# re-strike closes the previous strike early, so this is what a dense passage
+# can offer -- under it the stamp keeps the onset hop.
+ATTACK_MIN_POST_MS = 25.0
+# How far past the onset hop the audio is read. The foot is behind the onset
+# hop, but the attack's PEAK can be ahead of it on a strum and the contrast
+# check needs it.
+ATTACK_PEAK_MS = 60.0
+# Under this the rise is not an attack to speak of and nothing is corrected.
+ATTACK_MIN_DB = 6.0
+# No strike's attack is further back than this from the hop its onset fired
+# on: measured, a single note's is 43 ms and a strum's 11. A foot found
+# further back belongs to the note before, so nothing is corrected.
+ATTACK_MAX_BACK_MS = 55.0
+# Where a strike is stamped, relative to its own attack. Fitted so that the
+# single-note population does not move at all: on the takes
+# `tools/check_stamp.py` reads, a single note's stamp shifts by 0.0 ms and a
+# strum's by +32.9 ms, which takes the gap between the two from -26.5 ms to
+# -0.7. That tool re-fits it and fails if they part again.
+STAMP_LATENCY_MS = 40.0
+
+
+def attack_start(audio: np.ndarray, sample_rate: int,
+                 onset: int) -> int | None:
+    """Index in `audio` where the attack around `onset` began.
+
+    The quietest point of the lookback is the foot of this attack -- the
+    silence before an isolated strike, the dip between two notes in a dense
+    passage -- and the attack began at the last point still down there BEFORE
+    the attack's own peak. One level, `ATTACK_FOOT_DB` over that floor, and
+    nothing that depends on how loud the attack ends up being or on how far
+    the onset hop is from it.
+
+    That independence is the point. A walk back from the onset hop while the
+    envelope is still rising was tried first and abstains asymmetrically: a
+    single note's onset hop is ~41 ms after its attack and a strum's ~11 ms,
+    so the walk has four times as far to survive without stopping at a ripple
+    trough, and 28 % of single notes were corrected against 88 % of chords --
+    which closes the gap for the wrong reason.
+
+    The envelope is taken of the DIFFERENCE signal, a one-pole high pass: a
+    single string makes the plain RMS ripple at its own fundamental (12.2 ms
+    at the low E, against a window of a few), and an attack is broadband while
+    the ripple is not.
+
+    None where there is no resolvable attack: too little contrast, nothing
+    near the floor before the peak, a foot further back than any strike's can
+    be, or a foot at the very start of the lookback -- which is a rise that
+    began before the window and so is not this strike's. The caller then
+    leaves the stamp where the onset hop put it.
+    """
+    hop = max(1, int(round(ATTACK_ENV_HOP_MS / 1000.0 * sample_rate)))
+    win = max(hop, int(round(ATTACK_ENV_WIN_MS / 1000.0 * sample_rate)))
+    if len(audio) < win + 3 * hop:
+        return None
+    n = (len(audio) - win) // hop + 1
+    idx = np.arange(n) * hop
+    high = np.diff(audio.astype(np.float64), prepend=audio[0])
+    cs = np.concatenate(([0.0], np.cumsum(high ** 2)))
+    env = np.sqrt((cs[idx + win] - cs[idx]) / win) + 1e-12
+
+    last = min(max(onset // hop, 1), n - 2)
+    floor = float(env[:last + 1].min())
+    level = floor * 10.0 ** (ATTACK_FOOT_DB / 20.0)
+    # The search ends at this attack's loudest point, not at the onset hop.
+    # The envelope can be back near the floor by the time the onset fires --
+    # the difference signal is dominated by the high partials and those decay
+    # fastest -- and the LAST point near the floor is then a few milliseconds
+    # before the onset rather than the foot of the attack, which reads the
+    # attack 40 ms late. The peak may be either side of the onset hop: a
+    # single note's is already behind it and a strum's is still ahead, which
+    # is the whole reason this runs when the strike is closed rather than
+    # when the onset fires. Bounded by `ATTACK_MAX_BACK_MS` so a louder
+    # predecessor further back cannot be taken for this attack.
+    first = max(0, last - int(ATTACK_MAX_BACK_MS / 1000.0 * sample_rate / hop))
+    peak = first + int(np.argmax(env[first:]))
+    below = np.flatnonzero(env[:peak + 1] <= level)
+    if below.size == 0:
+        return None
+    j = int(below[-1])
+    if j <= 1:
+        return None                       # the floor is at the far end
+    if onset - j * hop > ATTACK_MAX_BACK_MS / 1000.0 * sample_rate:
+        return None                       # further back than any strike is
+    if float(env[j:].max()) < env[j] * 10.0 ** (ATTACK_MIN_DB / 20.0):
+        return None                       # not an attack
+    return j * hop
+
+
 class OnsetPitchCollector:
     """Aggregates post-onset pitch frames into one note per strike.
 
@@ -333,6 +481,12 @@ class AudioCapture:
         # that judged one chord in a song looks identical to a verifier that
         # was never asked, and the two are fixed in different places.
         self.windows_dropped_short = 0
+        # How many strikes were stamped from their own attack and how many
+        # kept the onset hop because none could be resolved. A correction that
+        # fires on a sparse passage and abstains on a dense one would trade
+        # one bias for another, so the split has to be readable.
+        self.stamps_corrected = 0
+        self.stamps_uncorrected = 0
         self.busy = False
 
     def _audio_callback(self, indata: np.ndarray, frames: int, time_info, status):
@@ -413,6 +567,18 @@ class AudioCapture:
                 sample_pos=base + i,
             )
             if strike is not None:
+                # The hop the onset fired on is not a fixed distance after the
+                # attack -- one hop for a strum, three or four for a single
+                # note (see `attack_start`). So the strike is re-stamped from
+                # its own attack. Done HERE rather than when the onset fired,
+                # because the attack's peak is still ahead of a strum's onset
+                # hop and the audio for it has not arrived yet; by the time
+                # the collector closes a strike there is ~104 ms of it.
+                # `sample_pos` keeps the onset hop: the verification window is
+                # cut from there and matched back to its strike by it, and
+                # both were calibrated on that audio.
+                strike.timestamp_ms = self._attack_stamp_ms(
+                    strike.sample_pos, strike.timestamp_ms)
                 self.note_queue.put(strike)
                 if strike.sample_pos is not None:
                     self._pending_windows.append(
@@ -432,6 +598,36 @@ class AudioCapture:
                 self.note_queue.put(TimestampedNote(note=result, timestamp_ms=elapsed_ms))
 
         self._emit_ready_windows()
+
+    def _attack_stamp_ms(self, onset_sample: int | None,
+                         fallback_ms: float) -> float:
+        """When this strike's attack began, plus the nominal stamp latency.
+
+        Reads over the ring, which already holds the audio, so nothing is
+        buffered for this and nothing is delayed. Falls back to the onset hop
+        wherever the attack cannot be resolved -- which is the behaviour this
+        replaces, so a failure costs nothing it did not already cost.
+        """
+        if onset_sample is None:
+            return fallback_ms
+        sr = self._sample_rate
+        pre = int(ATTACK_LOOKBACK_MS / 1000.0 * sr)
+        post = min(int(ATTACK_PEAK_MS / 1000.0 * sr),
+                   self._ring.written - onset_sample)
+        if post < int(ATTACK_MIN_POST_MS / 1000.0 * sr):
+            self.stamps_uncorrected += 1
+            return fallback_ms
+        audio = self._ring.read(onset_sample - pre, pre + post)
+        if audio is None:
+            self.stamps_uncorrected += 1
+            return fallback_ms
+        start = attack_start(audio, sr, pre)
+        if start is None:
+            self.stamps_uncorrected += 1
+            return fallback_ms
+        self.stamps_corrected += 1
+        attack = onset_sample - pre + start
+        return (attack * 1000.0 / sr) + STAMP_LATENCY_MS
 
     def _limit_pending_windows(self, next_pos: int) -> None:
         """Cut earlier strikes' windows short so they end before this one.
@@ -560,6 +756,8 @@ class AudioCapture:
         self.dropped_buffers = 0
         self.dropped_while_busy = 0
         self.windows_dropped_short = 0
+        self.stamps_corrected = 0
+        self.stamps_uncorrected = 0
 
         # Drain any leftover notes
         while not self.note_queue.empty():

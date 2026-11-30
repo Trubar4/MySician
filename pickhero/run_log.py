@@ -295,6 +295,19 @@ def write(fh, screen) -> None:
     # song; one judged beside thirty dropped is the answer.
     fh.write(f"windows_dropped_short\t"
              f"{getattr(capture, 'windows_dropped_short', 0)}\n")
+    # How many strikes were stamped from their OWN attack rather than from
+    # the hop aubio's onset fired on. That hop is one hop after a strum and
+    # three or four after a single note, so the two were stamped 24-34 ms
+    # apart with nothing in the playing to say so. Where the attack cannot
+    # be read the stamp keeps the onset hop, which is where a single note
+    # already sat -- so an abstention costs a single note nothing and only
+    # matters for a strum. A share that collapses is the one thing that
+    # would quietly bring the old bias back.
+    stamped = getattr(capture, "stamps_corrected", 0)
+    kept = getattr(capture, "stamps_uncorrected", 0)
+    fh.write(f"stamps_from_the_attack\t{stamped} of {stamped + kept}"
+             + (f" ({100.0 * stamped / (stamped + kept):.0f} %)"
+                if stamped + kept else "") + "\n")
     fh.write(f"rescued_notes\t{matcher.rescued_notes}\n")
     # Where the rescues that did NOT happen were lost. Held but never
     # asked means the audio window never arrived (a strike too close to

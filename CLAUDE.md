@@ -113,7 +113,7 @@ the file records it. Read these first; they are what to check before building an
 | **5x** | **A rule applied in one of the two places it belongs will be found again from the other side.** `shift_held` reached ten shortcuts and not the song list. The spike filter reached the listening and not the bar map. The footer wrap reached the playing screen and not the song list. Raising `SYNC_PULL_FRACTION` reached the constant and not the four chapters and one code comment that quote it. Close the class, not the instance. |
 | **4x** | **A status message must not outlive its situation**, and a setting under test must be readable AT the moment the measurement is taken. |
 | **3x** | **Anything reachable only from a shell does not exist on the machine that needs it most.** The merge tool in `tools/`, the ffmpeg fetch, the songs folder -- all three had to move into the app, because the laptop that needs them has only the .exe. |
-| **2x** | **A fixture that cannot contain the thing it controls for passes on anything.** A string/fret pairing that never met, a Nyquist test at a rate where nothing could alias, a 16 ms frame lateness under the floor it was meant to cross. Break the code on purpose; if the test still passes, the test is the bug. |
+| **3x** | **A fixture that cannot contain the thing it controls for passes on anything.** A string/fret pairing that never met, a Nyquist test at a rate where nothing could alias, a 16 ms frame lateness under the floor it was meant to cross, and four syntheses in a row that could not hold a chord against a single note. Break the code on purpose; if the test still passes, the test is the bug. |
 
 Two more that are stated once and are load-bearing everywhere:
 
@@ -3926,6 +3926,10 @@ pickhero/
   reading the FILE rather than the played track -- which fails on the unfixed code, with a file that really ends in silence as
   the control
 - `tests/test_unreadable_notes.py` — the GPIF `-1` fret (a muted string with no number), and that one note the reader cannot place no longer takes the whole track; 19 of its 23 fail on the unfixed code and the four that pass are the controls
+- `tests/test_attack_stamp.py` — a strike stamped from its own attack rather than from the hop aubio's onset fired on:
+  the arithmetic, the two sides of the onset hop a peak can be on, that the verification window's audio is bit-identical,
+  and the abstentions. Four of its tests fail on the unfixed wiring; the chord/single difference itself is NOT held here,
+  because a synthetic attack is instantaneous and fires on the same hop either way — `tools/check_stamp.py` holds it on real takes
 - `tests/test_detector.py` — feed known sine waves to aubio, verify correct note detection
 - `tests/test_tempo_sections.py` — the run split by the speed each stretch was played at, the strip tick, and that the completion screen says it
 - `tests/test_level_report.py` — the verdict on a run's input level, the automatic gate surviving a keypress, and the clock ratio not counting pauses; four of its tests fail on the unfixed code
@@ -10701,3 +10705,86 @@ that really are third-party lazy imports.
 - **The help page paginated again**, for the fourth time: one added line put a block onto a second page at 1080, which is the player's own
   screen. Two frame-timing keys that were a line each are one line now, with both labels and both values -- so no test of the wording had to
   move, which is what says it is the same page rather than a shortened one.
+
+## The Stamp Was The Hop, And The Hop Is Not A Fixed Distance After The Attack
+
+*"Und das größte offene Loch ist Timing, gemessen auf zwei Songs und bis heute nicht gebaut."* Measured first, on the recordings already
+here, and about half of it turned out not to be his hand at all.
+
+A strike is stamped at the hop where aubio's onset fired. Read against the attack the **waveform itself** shows, through the real audio path:
+
+| | takes | strikes | stamp after the attack |
+|---|---|---|---|
+| **single notes** | 11 | 53 | **+41 ms** (+27 to +51 per take) |
+| **chords** | 6 | 13 | **+11 ms** (−12 to +15) |
+| palm-muted | 3 | 31 | +13 ms |
+
+And on other gear a year later — the power-chord test takes against the Carol of the Bells arpeggio — **+14 / +20 / +20 ms against +43 / +47**.
+**Thirteen single-note takes (+27 … +51) against nine chord takes (−12 … +20), with no overlap at all**: 1 in 497 420 under the null, which is
+what makes thirteen chord strikes enough — the unit that matters is the take.
+
+**The mechanism is the hop count.** One hop is 11.6 ms at 44.1 kHz, so a single note is stamped 3.5 hops after its attack and a strum 1. A
+strum is a broadband transient, so at `onset_threshold` 0.05 the spectral flux clears the threshold on the FIRST hop where a single note needs
+three more. That is **24–34 ms of the 51 ms** by which this player's chord strikes lead his single notes as the matcher sees it (100 ms
+measured raw against the nearest written onset) — so between a quarter and two thirds of it, and none of it his playing.
+
+### The fix stamps every strike where a single note already sat
+
+`attack_start` finds the attack in the ring buffer and the strike is stamped `STAMP_LATENCY_MS` after it. **Normalised to the single-note value
+rather than to the attack itself**, and that is the whole reason this needs no migration: the timing report only ever measures single notes (a
+strum comes back subharmonic and `_times_its_own_strike` refuses it), so every `K` offset and every stored `audio_latency_offset_ms` on every
+machine was fitted against that population. Stamping at the attack would move all of them by 40 ms and invalidate a calibration this app asks
+the player to do by hand.
+
+Measured on those takes: **single notes move −0.0 ms [−4.0, +4.0] and chords +10.4 ms [−2.0, +48.0]**, and the gap between the two populations
+goes from **−23.2 / −26.5 ms to −8.9 / −0.7**.
+
+- **The two references disagree, and the disagreement is the finding.** `rel5` (5 % of the way to the attack's peak) and `abs12` (12 dB over
+  the pre-attack floor) read a sharp pluck the same and a strum 8 ms apart, because **a strum's strings arrive over tens of milliseconds and
+  there is no one instant to call its attack.** So the residual is between 1 and 9 ms depending on where in that ramp the question is asked,
+  and no rule can do better than name the range.
+- **The chord shift is wide [−2, +48] on purpose.** A strum's onset hop is a lottery — sometimes already at the attack, sometimes not — and
+  that variance is what is being removed. The median understates it; the quartiles are the honest picture.
+- **`sample_pos` keeps the onset hop.** The verification window is cut from it and matched back to its strike by it, and both were calibrated
+  on that audio: moving it would shift every window by the whole correction, past the `SKIP_MS` the chord verification was fitted with. A test
+  asserts the window's audio is bit-identical with the correction on and off.
+- **It runs when the strike is CLOSED, not when the onset fires.** A strum's attack peak is still ahead of its onset hop, so the audio for it
+  has not arrived yet; by the time the collector finalises a strike there is ~104 ms of it in the ring. Nothing is buffered for this and
+  nothing is delayed.
+- **An abstention costs a single note nothing.** Where the attack cannot be read the stamp keeps the onset hop — which is where a single note
+  already sat, by construction of `STAMP_LATENCY_MS` — so a failure only matters for a strum, and there **88–93 %** are read. That asymmetry
+  is what makes the whole thing safe rather than a new bias.
+- **Cost: 80–85 µs per strike**, once, and the callback goes from 0.097 to 0.114 ms of its 11.6 ms hop. The strike count is unchanged (116
+  either way on a real take), which is the control that says this re-stamps strikes rather than changing which ones arrive.
+
+### Five rules and four fixtures were thrown away first
+
+- **A walk back from the onset hop while the envelope is still rising** abstains asymmetrically, and that is structural: a single note's hop is
+  41 ms after its attack and a strum's 11, so the walk has four times as far to survive without stopping at a ripple trough. **28 % of single
+  notes were corrected against 88 % of chords**, which closes the gap for the wrong reason — the number was right and would have been a lie.
+- **A longer envelope window** smears the attack, the foot is then read partway up the rise, and the contrast check rightly throws it away:
+  110 of 129 abstentions at a 12 ms window.
+- **The plain RMS envelope** ripples at the struck string's own fundamental (12.2 ms at the low E, against a window of a few), so the envelope
+  is taken of the DIFFERENCE signal — a one-pole high pass. An attack is broadband and the ripple is not.
+- **Searching the foot up to the ONSET HOP rather than up to the attack's PEAK** reads the attack 40 ms late whenever the difference envelope
+  has fallen back near the floor by then, which it does: the high partials decay fastest. The foot has to be before the peak, and the peak may
+  be either side of the onset hop.
+- **Four syntheses in a row could not contain the case**, which is the fourth, fifth and sixth instance of that fault in this file: an
+  instantaneous synthetic attack makes aubio fire on the first hop for a single note AND a six-string strum, so the two are stamped on the
+  **same hop** and the fixture reports no difference to correct; a 4 ms RMS window over a 200 Hz sine is pure ripple; and a synthetic decay
+  loses its upper partials faster than a real string, so after 40 ms it falls below the dip before it and the rule abstains where on real
+  takes it does not. The chord/single difference and the dense case are therefore held by `tools/check_stamp.py` on real audio and by nothing
+  in the suite.
+
+### What is NOT claimed
+
+**The other half is unexplained.** It is either the player anticipating a strum or the strum's own spread, and this does not separate them: the
+attack width was measured both ways (chords 21.0 / 41.9 ms against single notes 36.5 / 32.4) and reads shorter on one set and longer on the
+other, so the spread hypothesis is neither supported nor refuted. What would settle it is a chord round in the click wizard, where the
+reference is exact.
+
+**The controls all hold**, and one of them improves: `check_chord_credit` credits every correct chord in full and still catches all seven
+deliberate errors; `check_ringing_rescue` damped takes +0; `check_subharmonic_rescue` no take loses a note; `check_palm_mute` unchanged to the
+decimal; `check_power_chord_credit`'s conviction gaps go **63.7 → 65.0**, 56.0 → 52.1 and 61.5 → 60.7 points -- one better, one worse,
+one unchanged, all three far inside the bound, which is the honest shape of it rather than a win. The run log carries
+`stamps_from_the_attack`, because a share that collapses is the one thing that would quietly bring the old bias back.
