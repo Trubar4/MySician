@@ -28,6 +28,7 @@ from typing import Callable
 import pygame
 
 from pickhero.audio import output as audio_output
+from pickhero.audio import timestretch
 from pickhero.audio.input import list_audio_devices
 from pickhero.config import (MAX_GATE_DB, MAX_LATENCY_OFFSET_MS,
                              MIN_GATE_DB, Config)
@@ -146,6 +147,29 @@ class SettingsMenuScreen:
         def cycle_view(step: int) -> None:
             here = VIEWS.index(c.default_view) if c.default_view in VIEWS else 0
             c.default_view = VIEWS[(here + step) % len(VIEWS)]
+
+        def cycle_stretch_engine(step: int) -> None:
+            order = list(timestretch.ENGINES)
+            here = (order.index(c.stretch_engine)
+                    if c.stretch_engine in order else 0)
+            for _ in range(len(order)):
+                here = (here + step) % len(order)
+                if not timestretch.available(order[here]):
+                    c.stretch_engine = order[here]
+                    return
+
+        def stretch_engine_text() -> str:
+            """What is set, and whether it can actually build.
+
+            The same rule as the audio output row above: the fall-back
+            belongs HERE rather than in a note after the keypress, because a
+            row saying "signalsmith" while WSOLA is doing the work is the one
+            thing this screen exists to stop.
+            """
+            why = timestretch.available(c.stretch_engine)
+            if why:
+                return f"{c.stretch_engine} — {why}"
+            return c.stretch_engine
 
         def cycle_chord_view(step: int) -> None:
             # The same ladder Shift+C walks, read through the same helper:
@@ -267,6 +291,18 @@ class SettingsMenuScreen:
             # A key of its own: "chords" was already taken by the chord
             # SCORING row further down, and two rows sharing one key is a
             # lookup that silently returns the wrong setting.
+            Setting("stretch_engine", "Stretch engine (Shift+X)",
+                    stretch_engine_text,
+                    cycle_stretch_engine,
+                    note="Which engine builds the slowed-down copy of a "
+                         "recording. Measured, neither holds pitch or time "
+                         "better than the measurement itself can tell, and "
+                         "wsola builds 1.6x faster -- so this is for your "
+                         "ears: the two smear differently. Nothing changes "
+                         "at full speed and the written tuning, where no "
+                         "copy is built at all.",
+                    is_default=lambda: (c.stretch_engine
+                                        == default.stretch_engine)),
             Setting("chord_view", "Chords (Shift+C)",
                     lambda: _chord_view_text(c),
                     cycle_chord_view,

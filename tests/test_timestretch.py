@@ -177,3 +177,170 @@ class TestNearbySpeedsAreDifferentFiles:
         f.write_bytes(b"x" * 10)
         assert (timestretch.cache_name(f, 0.9891)
                 == timestretch.cache_name(f, 0.9891))
+
+
+# ── The second engine ───────────────────────────────────────────────────────
+# `python-stretch` (Signalsmith Stretch) builds the same copy a different
+# way, behind Shift+X. It is an OPTIONAL dependency and the rules that matter
+# are the ones that keep it from becoming a hard one, and the ones that keep
+# a copy built by one engine from being served for the other.
+
+needs_signalsmith = pytest.mark.skipif(
+    bool(timestretch.available("signalsmith")),
+    reason=timestretch.available("signalsmith") or "")
+
+
+class TestAnEngineThatIsNotThereIsNotAFault:
+    def test_wsola_is_always_available(self):
+        assert timestretch.available("wsola") == ""
+
+    def test_an_unknown_engine_says_so_rather_than_raising(self):
+        assert "no such stretch engine" in timestretch.available("nope")
+
+    def test_an_absent_engine_is_a_sentence_and_not_an_exception(self,
+                                                                monkeypatch):
+        """An optional dependency may never become a hard one: the app opens,
+        the song plays, and exactly one engine is missing."""
+        monkeypatch.setattr(timestretch, "_AVAILABLE", {})
+        import builtins
+        real = builtins.__import__
+
+        def refuse(name, *args, **kwargs):
+            if name == "python_stretch":
+                raise ImportError("no")
+            return real(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", refuse)
+        why = timestretch.available("signalsmith")
+        assert why and "pip install python-stretch" in why
+
+    def test_the_advice_carries_no_placeholder(self, monkeypatch):
+        """The fluidsynth advice once named `<soundfont>.sf2` and the player
+        ran it verbatim, as anybody would."""
+        monkeypatch.setattr(timestretch, "_AVAILABLE", {})
+        import builtins
+        real = builtins.__import__
+
+        def refuse(name, *args, **kwargs):
+            if name == "python_stretch":
+                raise ImportError("no")
+            return real(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", refuse)
+        assert "<" not in timestretch.available("signalsmith")
+
+    def test_a_build_falls_back_rather_than_refusing_the_song(self, tmp_path,
+                                                              monkeypatch):
+        """The caller says so on screen; the build just produces something
+        playable."""
+        monkeypatch.setattr(timestretch, "available",
+                            lambda engine: "" if engine == "wsola" else "no")
+        asked = []
+        monkeypatch.setattr(timestretch, "_decode",
+                            lambda path: (_tone()[:, None], 44100))
+        monkeypatch.setattr(
+            timestretch, "stretch",
+            lambda s, f, p=None, engine="wsola", rate=44100:
+                asked.append(engine) or s)
+        built = timestretch.build(tmp_path / "x.mp3", 0.8, tmp_path / "c",
+                                  engine="signalsmith")
+        assert asked == ["wsola"]
+        # ...and under the name WSOLA's copy would have had, so the next run
+        # at the default engine finds it rather than building it again.
+        assert built.name == timestretch.cache_name(tmp_path / "x.mp3", 0.8)
+
+
+class TestTheCacheKeyCarriesTheEngine:
+    """Or switching engines serves the other one's file -- which would make
+    an A/B compare one engine with itself, and is the fault the sync rate
+    caused once already."""
+
+    def test_two_engines_are_two_files(self, tmp_path):
+        song = tmp_path / "x.mp3"
+        song.write_bytes(b"x")
+        assert (timestretch.cache_name(song, 0.8, engine="wsola")
+                != timestretch.cache_name(song, 0.8, engine="signalsmith"))
+
+    def test_the_default_engine_keeps_the_name_it_always_had(self, tmp_path):
+        """Every copy already cached on the player's two laptops stays valid.
+        Same rule as `song_tempo_factors` not storing 1.0."""
+        song = tmp_path / "x.mp3"
+        song.write_bytes(b"x")
+        plain = timestretch.cache_name(song, 0.8)
+        assert plain == timestretch.cache_name(song, 0.8, engine="wsola")
+        assert timestretch.DEFAULT_ENGINE not in plain
+
+    def test_the_name_says_which_engine_built_it(self, tmp_path):
+        song = tmp_path / "x.mp3"
+        song.write_bytes(b"x")
+        assert "sign" in timestretch.cache_name(song, 0.8,
+                                                engine="signalsmith")
+
+
+@needs_signalsmith
+class TestSignalsmithKeepsTheClaimsWsolaKeeps:
+    def test_the_length_is_exact(self):
+        """An unchanged length is what keeps every sync point, every offset
+        and the whole sync map still describing the file."""
+        source = _tone(seconds=4.0)
+        for factor in (1.25, 1.5, 2.0):
+            out = timestretch.stretch(source, factor, None, "signalsmith")
+            assert len(out) == int(round(len(source) * factor)), factor
+
+    def test_and_the_end_of_the_copy_still_carries_MUSIC(self):
+        """Which is the half the length alone cannot say, and the first
+        version of this class could not fail.
+
+        The engine reports 2646 samples of ramp-up -- a constant 60 ms at
+        every speed -- so the head has to be cut; cutting it without feeding
+        the extra input makes the copy 60 ms short, and the defensive pad
+        that keeps the LENGTH right then fills that with silence. The length
+        assertion above passes either way. What a dropped tail really costs
+        is the last tenth of a second of the song, so that is what is asked
+        about."""
+        source = _tone(seconds=4.0)
+        out = timestretch.stretch(source, 1.25, None, "signalsmith")
+        # Against the copy's OWN level, so this says nothing about how loud
+        # the take happened to be.
+        last = float(np.sqrt(np.mean(out[-int(44100 * 0.02):, 0] ** 2)))
+        whole = float(np.sqrt(np.mean(out[:, 0] ** 2)))
+        assert last > 0.25 * whole, (last, whole)
+
+    def test_the_pitch_is_unchanged(self):
+        source = _tone()
+        out = timestretch.stretch(source, 1.5, None, "signalsmith")
+        assert abs(_dominant(out) - _dominant(source)) < 3.0
+
+    def test_stereo_stays_stereo(self):
+        mono = _tone()
+        stereo = np.stack([mono, mono * 0.5], axis=1)
+        out = timestretch.stretch(stereo, 1.25, None, "signalsmith")
+        assert out.shape[1] == 2
+        assert out.dtype == np.float32
+        # and the channels are not swapped or summed
+        assert abs(np.abs(out[:, 1]).max() / np.abs(out[:, 0]).max() - 0.5) < 0.1
+
+    def test_it_reports_only_what_it_can_report(self):
+        """One opaque call, so 0 and 1 and nothing between -- which is why
+        the HUD counts seconds instead of showing a percentage that would
+        stand still."""
+        seen = []
+        timestretch.stretch(_tone(), 1.25,
+                            lambda f: seen.append(f) or True, "signalsmith")
+        assert seen == [0.0, 1.0]
+
+    def test_a_build_nobody_wants_is_abandoned_before_the_work(self):
+        with pytest.raises(timestretch.Cancelled):
+            timestretch.stretch(_tone(), 1.25, lambda f: False, "signalsmith")
+
+    def test_a_varying_rate_is_wsola_whatever_is_asked_for(self):
+        """Measured rather than preferred: the binding is not stateful across
+        calls, so bending the factor means blocks and every block boundary
+        carries its own fade-in -- a steady sine in 1, 8 and 64 blocks comes
+        back with 1, 10 and 61 frames under half the median envelope."""
+        source = _tone()
+        asked = timestretch.stretch(source, lambda p: 1.5, None,
+                                    "signalsmith")
+        wsola = timestretch.stretch(source, lambda p: 1.5, None, "wsola")
+        assert len(asked) == len(wsola)
+        assert np.array_equal(asked, wsola)

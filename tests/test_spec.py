@@ -135,6 +135,31 @@ class TestEveryLazyImportIsNamed:
                       and "." not in name
                       and name not in sys.stdlib_module_names)
 
+    def _named(self):
+        """(hiddenimports, NOT_BUNDLED), read as LISTS rather than as text.
+
+        A substring search over the whole spec passes on a name that only
+        appears in a comment, which is a loophole wide enough to drive the
+        fault this rule exists to catch straight through: "I mentioned it"
+        is not "it is in the bundle". These are the two lists that decide,
+        and a package has to be in one of them.
+        """
+        import ast
+        spec = ast.parse((ROOT / "pickhero.spec").read_text(encoding="utf-8"))
+        bundled, excluded = set(), set()
+        for node in ast.walk(spec):
+            if (isinstance(node, ast.keyword)
+                    and node.arg == "hiddenimports"
+                    and isinstance(node.value, ast.List)):
+                bundled |= {e.value for e in node.value.elts
+                            if isinstance(e, ast.Constant)}
+            if (isinstance(node, ast.Assign) and isinstance(node.value, ast.List)
+                    and any(getattr(t, "id", "") == "NOT_BUNDLED"
+                            for t in node.targets)):
+                excluded |= {e.value for e in node.value.elts
+                             if isinstance(e, ast.Constant)}
+        return bundled, excluded
+
     def _is_module(self, name):
         """A module rather than a name imported FROM one."""
         parts = name.split(".")
@@ -152,12 +177,36 @@ class TestEveryLazyImportIsNamed:
             + ", ".join(missing))
 
     def test_nor_is_a_package_that_is_not_ours(self):
-        spec = (ROOT / "pickhero.spec").read_text(encoding="utf-8")
+        bundled, excluded = self._named()
         missing = [name for name in self._outside()
-                   if f'"{name}"' not in spec]
+                   if name not in bundled and name not in excluded]
         assert not missing, (
-            "third-party package imported only inside a function and not in "
-            "pickhero.spec: " + ", ".join(missing))
+            "third-party package imported only inside a function and in "
+            "neither hiddenimports nor NOT_BUNDLED in pickhero.spec: "
+            + ", ".join(missing))
+
+    def test_a_package_is_bundled_or_deliberately_not(self):
+        """Never both, and never only in a comment.
+
+        Both lists are a decision; a name in both says the decision was not
+        taken, and a name in neither is the omission this rule exists for.
+        """
+        bundled, excluded = self._named()
+        assert not (bundled & excluded), sorted(bundled & excluded)
+        assert "madmom_infer" in bundled
+        assert excluded, "NOT_BUNDLED exists so that leaving one out is said"
+        for name in excluded:
+            assert name in self._outside(), (
+                f"{name} is listed as deliberately not bundled and is not a "
+                f"third-party lazy import at all")
+
+    def test_the_lists_are_read_and_not_grepped(self):
+        """The rule above passed on a name that was only ever in a comment,
+        which is what this checks it no longer does."""
+        bundled, excluded = self._named()
+        assert "ffmpeg" not in bundled and "ffmpeg" not in excluded
+        spec = (ROOT / "pickhero.spec").read_text(encoding="utf-8")
+        assert "ffmpeg" in spec            # it IS discussed, at length
 
     def test_and_there_really_are_some_to_find(self):
         """Without this the rule above passes by finding nothing, which is

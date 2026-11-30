@@ -33,6 +33,7 @@ Two things it is honest about:
 """
 
 import hashlib
+import sys
 import wave
 from pathlib import Path
 from typing import Callable
@@ -82,12 +83,99 @@ PHASES = 512
 BLOCK = 1 << 15
 
 
+#: The engines that can build the stretched copy. WSOLA is this module's
+#: own and is always there; "signalsmith" is the `python-stretch` wheel, a
+#: phase vocoder with no system library and no compiler under it (75 kB on
+#: macOS arm64, 96 kB on Windows). It is an OPTIONAL dependency and may
+#: never become a hard one: absent, `available` says so in one sentence and
+#: the build falls back to WSOLA.
+#:
+#: Measured through this project's own instrument -- `tools/check_timestretch.py
+#: --engine both`, on the player's own takes:
+#:
+#:                                  WSOLA        signalsmith
+#:     pitch, sustained chord      -15 ct        +0 ct    (precision +-8 ct)
+#:     pitch, fast line / take      +3 ct        +0 ct
+#:     drift at 90 %               +0.027 ms/s  -0.001
+#:     drift at 70 %               +0.006       +0.002
+#:     drift at 50 %               +0.110       -0.001
+#:     length, every speed          exact        exact
+#:     build at 80 %                3.7 s        6.1 s   (on a 4:37 song)
+#:     build at 50 %                5.7 s        9.5 s
+#:
+#: **Signalsmith is measurably better on both axes and by amounts nobody
+#: can act on.** 15 cents is a sixth of a semitone and shows only on a
+#: sustained chord, where WSOLA's overlap-add has most to do; 0.110 ms/s is
+#: 20 ms over three minutes, far under `AUDIBLE_MS` -- though it does cross
+#: that tool's own fitted threshold at 50 %, which it has been doing at HEAD
+#: for a while because nobody had run it. What is measurable the other way
+#: is the build: WSOLA is 1.6x faster, and the recording is silent until it
+#: lands.
+#:
+#: **So this exists for the EAR and the default stays WSOLA.** A phase
+#: vocoder and an overlap-add smear differently -- drums before guitars for
+#: one, a flutter on a strummed chord for the other -- and no number here
+#: can rank those. Shift+X is how the player decides, on a looped bar, with
+#: both copies already cached.
+#:
+#: A warning with it, because it cost a wrong conclusion on the way here: a
+#: scratch script of mine read WSOLA's drift as 0.33-0.89 ms/s by taking the
+#: MEDIAN of the click gaps against a baseline it measured, where the tool
+#: takes the MEAN against the nominal spacing. WSOLA slides every window up
+#: to 6 ms to the place it best continues the last, so the median reads the
+#: typical gap rather than the total span -- which is the wrong statistic
+#: for "does it keep time", and it made Signalsmith look 25 times better
+#: than it is.
+ENGINES = ("wsola", "signalsmith")
+DEFAULT_ENGINE = "wsola"
+
+
+_AVAILABLE: dict[str, str] = {}
+
+
+def available(engine: str) -> str:
+    """"" if this engine can build, else one sentence saying why not.
+
+    A sentence rather than an exception: an optional dependency may never
+    become a hard one, so a machine without the wheel opens the app, plays
+    the song, and is missing exactly one engine.
+
+    Remembered, because the answer is asked every frame -- the fit check
+    reads it -- and a FAILED import is not a dict lookup: it walks the whole
+    import machinery again every time.
+    """
+    if engine == "wsola":
+        return ""
+    if engine != "signalsmith":
+        return f"no such stretch engine: {engine}"
+    if engine in _AVAILABLE:
+        return _AVAILABLE[engine]
+    try:
+        import python_stretch                      # noqa: F401
+    except Exception:
+        frozen = getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS")
+        if frozen:
+            # There is nothing to drop beside the .exe: this is a Python
+            # package inside the bundle, not a program like ffmpeg. So the
+            # sentence names the build rather than a fix nobody can apply.
+            _AVAILABLE[engine] = ("this build was made without the "
+                                  "signalsmith engine — Shift+X switches "
+                                  "back to WSOLA")
+        else:
+            _AVAILABLE[engine] = ("the signalsmith engine is not installed "
+                                  "— run: pip install python-stretch")
+        return _AVAILABLE[engine]
+    _AVAILABLE[engine] = ""
+    return ""
+
+
 class Cancelled(RuntimeError):
     """The stretch was abandoned because nobody wants it any more."""
 
 
 def stretch(samples: np.ndarray, factor: float | Callable[[float], float],
-            progress: Callable[[float], bool] | None = None) -> np.ndarray:
+            progress: Callable[[float], bool] | None = None,
+            engine: str = DEFAULT_ENGINE, rate: int = 44100) -> np.ndarray:
     """Make the audio `factor` times as long at the same pitch.
 
     `samples` is float32, mono `(n,)` or `(n, channels)`. A factor above 1
@@ -116,6 +204,16 @@ def stretch(samples: np.ndarray, factor: float | Callable[[float], float],
         return samples.copy()
     if not varying and abs(factor - 1.0) < 1e-3:
         return samples.copy()
+    # A VARYING rate is WSOLA's whatever is asked for, and that is measured
+    # rather than a preference: the python-stretch binding is not stateful
+    # across calls, so bending the factor means processing in blocks and
+    # every block boundary carries its own fade-in. Fed a steady sine in 1,
+    # 8 and 64 blocks, the frames under half the median envelope come back
+    # 1, 10 and 61 -- one dropout per seam. Nothing in the app reaches this
+    # (the sync correction warps the TAB, so no plan goes into the file any
+    # more), and a dropout a second would be worse than either engine.
+    if not varying and engine != "wsola" and not available(engine):
+        return _signalsmith(samples, float(factor), rate, progress)
     at = factor if varying else (lambda _fraction: factor)
     biggest = (max(at(i / 32.0) for i in range(33)) if varying else factor)
 
@@ -163,6 +261,64 @@ def stretch(samples: np.ndarray, factor: float | Callable[[float], float],
     # this is the same answer computed forward.
     tail = max(0.0, n - read) * at(min(1.0, read / n))
     return out[:max(1, min(out_len, int(round(write + tail))))]
+
+
+def _signalsmith(samples: np.ndarray, factor: float, rate: int,
+                 progress: Callable[[float], bool] | None) -> np.ndarray:
+    """The same job through `python-stretch` (Signalsmith Stretch).
+
+    Three things it has to get right, and each was measured rather than
+    reasoned about:
+
+    - **The LENGTH has to be exact**, because an unchanged length is what
+      keeps every sync point, every offset and the whole sync map still
+      describing the file. The engine reports `outputLatency()` samples of
+      ramp-up at the front -- a constant **2646 samples, 60.0 ms, at every
+      speed** -- so trimming them makes the copy 60 ms short. The input is
+      padded with that much silence (in INPUT time, so `latency / factor`)
+      and the head is then cut: measured at **+0 samples** on the player's
+      own song at 80 % and 50 %, and on a click track at every speed from
+      90 % down to 50 %.
+    - **One call, not blocks.** See the note in `stretch`: the binding is
+      not stateful across calls, so each one fades its own output in.
+    - **There is no progress inside that call**, which is why `report` is
+      only ever told 0 and 1 here. The HUD shows elapsed seconds instead of
+      a percentage while nothing can report a fraction -- a number that
+      stands still is indistinguishable from a frozen app, which is a fault
+      this project has already shipped.
+    """
+    import python_stretch
+
+    if progress is not None and progress(0.0) is False:
+        raise Cancelled()
+    n, channels = samples.shape
+    engine = python_stretch.Signalsmith.Stretch()
+    engine.preset(channels, rate)
+    engine.setTimeFactor(1.0 / factor)
+    latency = int(engine.outputLatency())
+    tail = min(n, int(np.ceil(latency / factor)) + 1)
+    # Padded with the last `tail` samples REVERSED rather than with silence,
+    # and that was measured rather than chosen. A phase vocoder's final
+    # analysis window straddles the end of its input, so padding with zeros
+    # cross-fades the copy into them: the last 60 ms comes out at 0.3 % of
+    # the song's own level, and MORE padding does not help -- the fade
+    # follows where the signal stopped, not where the buffer did. Fed the
+    # mirrored tail instead, the same frames come back at 44 %. Everything
+    # past the original length is discarded, so the mirror only ever exists
+    # to keep that last window fed.
+    fed = np.empty((channels, n + tail), dtype=np.float32)
+    fed[:, :n] = samples.T
+    if tail:
+        fed[:, n:] = samples.T[:, -tail:][:, ::-1]
+    out = np.asarray(engine.process(np.ascontiguousarray(fed)),
+                     dtype=np.float32)
+    want = int(round(n * factor))
+    out = out[:, latency:latency + want].T
+    if len(out) < want:                        # a shorter tail than asked for
+        out = np.vstack([out, np.zeros((want - len(out), channels), np.float32)])
+    if progress is not None and progress(1.0) is False:
+        raise Cancelled()
+    return np.ascontiguousarray(out)
 
 
 def _best_offset(mono: np.ndarray, reference: np.ndarray,
@@ -331,8 +487,19 @@ def _resample(samples: np.ndarray, ratio: float, out_n: int) -> np.ndarray:
 
 def cache_name(path: Path, tempo_factor: float,
                plan: tuple[tuple[float, float], ...] = (),
-               semitones: float = 0.0) -> str:
-    """A file name that changes when the recording or the speed does."""
+               semitones: float = 0.0,
+               engine: str = DEFAULT_ENGINE) -> str:
+    """A file name that changes when the recording, the speed or the ENGINE does.
+
+    The engine has to be in here or switching engines serves the other one's
+    file -- which is the fault the sync rate caused once already, and it
+    would make an A/B comparison compare one engine with itself.
+
+    It is in the key only when it is NOT the default, so every copy already
+    cached on the player's two laptops stays valid: the default engine's
+    name is what it always was. Same rule as `song_tempo_factors` not
+    storing 1.0 -- an entry saying "the standard value" says nothing.
+    """
     try:
         stat = path.stat()
         stamp = f"{stat.st_size}_{int(stat.st_mtime)}"
@@ -345,25 +512,36 @@ def cache_name(path: Path, tempo_factor: float,
     # file, so a second attempt at syncing a recording would quietly play
     # the first attempt's copy.
     shape = ";".join(f"{a:.4f}:{b:.6f}" for a, b in plan)
+    extra = "" if engine == DEFAULT_ENGINE else f"|{engine}"
     key = hashlib.sha1(
         f"{path.resolve()}|{stamp}|{tempo_factor:.6f}|{shape}"
-        f"|{semitones:+.3f}".encode()
+        f"|{semitones:+.3f}{extra}".encode()
     ).hexdigest()[:12]
     return (f"{path.stem[:32]}_{int(round(tempo_factor * 100)):03d}"
-            f"{f'_{semitones:+.0f}st' if semitones else ''}_{key}.wav")
+            f"{f'_{semitones:+.0f}st' if semitones else ''}"
+            f"{'' if engine == DEFAULT_ENGINE else f'_{engine[:4]}'}"
+            f"_{key}.wav")
 
 
 def build(path: Path, tempo_factor: float, cache_dir: Path,
           progress: Callable[[float], bool] | None = None,
           plan: tuple[tuple[float, float], ...] = (),
-          semitones: float = 0.0) -> Path:
+          semitones: float = 0.0,
+          engine: str = DEFAULT_ENGINE) -> Path:
     """Return a WAV of `path` at this speed and pitch, building it if needed.
 
     Blocking and slow by design -- seconds for a whole song. Call it off the
     game loop, and pass `progress` so the player can see it moving.
     """
     cache_dir = Path(cache_dir)
-    target = cache_dir / cache_name(Path(path), tempo_factor, plan, semitones)
+    # An engine that cannot build is not a reason to refuse the song: it
+    # falls back to WSOLA, which is the whole of what "an optional
+    # dependency may never become a hard one" means here. The CALLER says so
+    # on screen; this just builds something playable.
+    if available(engine):
+        engine = DEFAULT_ENGINE
+    target = cache_dir / cache_name(Path(path), tempo_factor, plan,
+                                    semitones, engine)
     if target.exists():
         return target
     if progress is not None and progress(0.0) is False:
@@ -380,10 +558,12 @@ def build(path: Path, tempo_factor: float, cache_dir: Path,
     ratio = 2.0 ** (semitones / 12.0) if semitones else 1.0
     curve = rate_curve(plan)
     if curve is None:
-        stretched = stretch(samples, ratio / tempo_factor, progress)
+        stretched = stretch(samples, ratio / tempo_factor, progress,
+                            engine, rate)
     else:
         stretched = stretch(
-            samples, lambda p: ratio * curve(p) / tempo_factor, progress)
+            samples, lambda p: ratio * curve(p) / tempo_factor, progress,
+            engine, rate)
     if semitones:
         # Back down to the pitch that was asked for. The length it lands on
         # is the one the speed alone would have given, so every offset and

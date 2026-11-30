@@ -388,7 +388,8 @@ class TestSlowedPractice:
         ran_in = []
         monkeypatch.setattr(
             timestretch, "build",
-            lambda path, tempo, cache, progress=None, plan=(), semitones=0: ran_in.append(
+            lambda path, tempo, cache, progress=None, plan=(), semitones=0,
+            engine="wsola": ran_in.append(
                 threading.current_thread()) or (tmp_path / "x.wav"))
         screen = self._screen(tmp_path, monkeypatch, 0.8)
         screen._ensure_mp3_source()
@@ -409,7 +410,8 @@ class TestSlowedPractice:
         reports = []
         monkeypatch.setattr(
             timestretch, "build",
-            lambda path, tempo, cache, progress=None, plan=(), semitones=0:
+            lambda path, tempo, cache, progress=None, plan=(), semitones=0,
+            engine="wsola":
                 reports.append(progress(0.5)) or (tmp_path / "x.wav"))
         screen = self._screen(tmp_path, monkeypatch, 0.8)
         screen._ensure_mp3_source()
@@ -2080,7 +2082,8 @@ class TestTheRecordingFollowsTheTuning:
         screen = self._screen(tmp_path, monkeypatch, tempo=1.0, transpose=-2)
         asked = {}
 
-        def fake_build(path, tempo, cache_dir, report, semitones=0.0):
+        def fake_build(path, tempo, cache_dir, report, semitones=0.0,
+                       engine="wsola"):
             asked["tempo"] = tempo
             asked["semitones"] = semitones
             return tmp_path / "built.wav"
@@ -2584,3 +2587,141 @@ class TestWhereTheMapCameFromTravelsWithIt:
         screen = self._screen(tmp_path, monkeypatch)
         screen._config.song_mp3_anchors["song"] = [list(p) for p in self.STEP]
         assert not screen._sync_map().made
+
+
+class TestWhichEngineStretchedTheRecording:
+    """Shift+X picks between the app's own WSOLA and Signalsmith.
+
+    Both engines are asked for the same length and both deliver it to the
+    sample, which is the whole point of them -- so a copy from the other
+    engine looks like a fit on every other test there is. Nothing but the
+    engine itself can say, which is why it is tracked in three places: the
+    cache name on disk, this screen's one-entry memo, and the fit check.
+    """
+
+    def _screen(self, tmp_path, monkeypatch, tempo=0.8, engine="wsola"):
+        song = tmp_path / "backing.mp3"
+        song.write_bytes(b"x")
+        config = Config()
+        config.set_mp3_path_for("song", str(song))
+        config.set_tempo_factor_for("song", tempo)
+        config.stretch_engine = engine
+        monkeypatch.setattr(Mp3Player, "open", lambda self: True)
+        monkeypatch.setattr(Mp3Player, "ready", property(lambda self: True))
+        monkeypatch.setattr(Config, "save", lambda self: None)
+        screen = PlayingScreen(_timeline(), config=config, song_key="song")
+        screen._playing = True
+        return screen
+
+    def _press(self, screen, shift=True):
+        # The CHARACTER is one of the three signals `shift_held` reads -- a
+        # capital X is what was typed, however the layout produced it -- so
+        # an unshifted press has to carry a lower-case one or it is a shifted
+        # press with the modifier missing, which is the case that rule exists
+        # for.
+        return screen.handle_event(pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_x,
+            mod=pygame.KMOD_LSHIFT if shift else 0,
+            unicode="X" if shift else "x"))
+
+    def test_the_key_switches_the_engine(self, tmp_path, monkeypatch):
+        screen = self._screen(tmp_path, monkeypatch)
+        monkeypatch.setattr(timestretch, "available", lambda engine: "")
+        self._press(screen)
+        assert screen._config.stretch_engine == "signalsmith"
+        self._press(screen)
+        assert screen._config.stretch_engine == "wsola"
+
+    def test_the_plain_key_still_lowers_the_gate(self, tmp_path, monkeypatch):
+        """An `elif` chain is read in order, so a shifted key placed after its
+        unshifted twin is never reached -- which is how the chord view once
+        shipped inert."""
+        screen = self._screen(tmp_path, monkeypatch)
+        before = screen._noise_gate_db
+        self._press(screen, shift=False)
+        assert screen._noise_gate_db == before - 5
+        assert screen._config.stretch_engine == "wsola"
+
+    def test_an_engine_that_is_not_installed_says_so_and_does_not_switch(
+            self, tmp_path, monkeypatch):
+        """An optional dependency may never become a hard one, and a key that
+        silently does nothing is worse than one that says why."""
+        screen = self._screen(tmp_path, monkeypatch)
+        monkeypatch.setattr(
+            timestretch, "available",
+            lambda engine: "" if engine == "wsola" else "not installed")
+        self._press(screen)
+        assert screen._config.stretch_engine == "wsola"
+        assert "not installed" in (screen._status_note_text() or "")
+
+    def test_a_copy_from_the_other_engine_is_not_a_fit(self, tmp_path,
+                                                       monkeypatch):
+        screen = self._screen(tmp_path, monkeypatch)
+        monkeypatch.setattr(timestretch, "available", lambda engine: "")
+        screen._mp3_player._scale = screen._mp3_scale()
+        screen._mp3_loaded_build = 0.8
+        screen._mp3_loaded_source_transpose = 0
+        screen._mp3_loaded_engine = "wsola"
+        assert screen._mp3_source_fits()
+        screen._config.stretch_engine = "signalsmith"
+        assert not screen._mp3_source_fits()
+
+    def test_nor_is_it_a_hit_in_the_memo_in_front_of_the_cache(
+            self, tmp_path, monkeypatch):
+        """The cache on disk has it right; it was this one-entry memo that
+        did not, for the transpose, once already."""
+        screen = self._screen(tmp_path, monkeypatch)
+        monkeypatch.setattr(timestretch, "available", lambda engine: "")
+        entry = (0.8, screen._mp3_path(), "x.wav", 0, "wsola")
+        assert screen._mp3_stretch_matches(entry, 0.8)
+        screen._config.stretch_engine = "signalsmith"
+        assert not screen._mp3_stretch_matches(entry, 0.8)
+
+    def test_the_engine_reaches_the_build(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(timestretch, "available", lambda engine: "")
+        screen = self._screen(tmp_path, monkeypatch, engine="signalsmith")
+        asked = []
+        monkeypatch.setattr(
+            timestretch, "build",
+            lambda path, tempo, cache, progress=None, plan=(), semitones=0,
+            engine="wsola": asked.append(engine) or (tmp_path / "x.wav"))
+        screen._ensure_mp3_source()
+        screen._mp3_stretch_thread.join(timeout=5)
+        assert asked == ["signalsmith"]
+
+    def test_an_engine_that_cannot_build_is_never_asked_for(self, tmp_path,
+                                                            monkeypatch):
+        """The fall-back is in ONE place -- `_stretch_engine` -- or the fit
+        check compares the engine that was asked for against the one that was
+        used and rebuilds the same copy for ever."""
+        screen = self._screen(tmp_path, monkeypatch, engine="signalsmith")
+        monkeypatch.setattr(
+            timestretch, "available",
+            lambda engine: "" if engine == "wsola" else "not installed")
+        assert screen._stretch_engine() == "wsola"
+
+    def test_the_hud_counts_seconds_while_nothing_can_report_a_fraction(
+            self, tmp_path, monkeypatch):
+        """Signalsmith is one opaque call, so its percentage would stand at
+        0 % for six to ten seconds -- which is what a frozen app looks like.
+        Not a special case for one engine: the decode happens before the
+        first report either way."""
+        screen = self._screen(tmp_path, monkeypatch)
+        screen._mp3_stretch_progress = 0.0
+        screen._mp3_stretch_since = time.perf_counter() - 4.0
+        assert "4 s" in screen._mp3_hud_text()
+        screen._mp3_stretch_progress = 0.42
+        assert "42%" in screen._mp3_hud_text()
+
+    def test_the_footer_names_it_only_when_it_is_not_the_default(
+            self, tmp_path, monkeypatch):
+        """The rule W and Q already follow: an entry that would say "wsola"
+        on every song ever played is the wallpaper this footer was cut down
+        to remove, and this footer has already cost a row of music once by
+        wrapping to a second line."""
+        monkeypatch.setattr(timestretch, "available", lambda engine: "")
+        screen = self._screen(tmp_path, monkeypatch)
+        assert not [e for e, _ in screen.footer_segments() if "Stretch" in e]
+        screen._config.stretch_engine = "signalsmith"
+        named = [e for e, _ in screen.footer_segments() if "Stretch" in e]
+        assert named and "signalsmith" in named[0]

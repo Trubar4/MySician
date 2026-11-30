@@ -17,3 +17,9 @@ certifi>=2024.2.2
 # runtime, sha256-pinned, into a cache outside this tree. Nothing here vendors
 # or redistributes them. See that module's header.
 madmom-infer>=0.2.0
+# The second time-stretch engine (Signalsmith Stretch), behind Shift+X. One
+# wheel of 75-100 kB with no system library and no compiler under it. OPTIONAL
+# and must stay so: absent, `timestretch.available` says so in one sentence and
+# the app keeps using its own WSOLA. Deliberately NOT in pickhero.spec -- see
+# NOT_BUNDLED there for why the .exe still ships with WSOLA.
+python-stretch>=0.3.1

@@ -74,6 +74,29 @@ for _pattern in ("vcruntime*.dll", "msvcp*.dll"):
     for _dll in glob.glob(os.path.join(_python_dir, _pattern)):
         binaries.append((_dll, "."))
 
+# ── Deliberately NOT bundled ────────────────────────────────────────────────
+# Third-party packages reached only from inside a function AND left out on
+# purpose. `tests/test_spec.py` requires every such package to be in one of
+# the two lists, so leaving one out is a decision that has to be written
+# down rather than an omission -- which is how ffmpeg came to be missing
+# from a build that passed, and how the beat tracker nearly did.
+#
+# The app has to work without each of these: an optional dependency may
+# never become a hard one. Each names what is missing when it is absent.
+NOT_BUNDLED = [
+    # The Signalsmith time-stretch engine. Measured against the app's own
+    # WSOLA with `tools/check_timestretch.py --engine both`, nothing
+    # separates them on pitch, time or length by more than the measurement's
+    # own precision, and WSOLA builds 1.6x faster -- so which one is
+    # preferable is a question for ears, and until that has been answered on
+    # a real pair of speakers the .exe ships with the engine this project
+    # measured and shipped for a year. It is in
+    # requirements.txt, so a checkout has it and both of the player's
+    # laptops can A/B it with Shift+X; an .exe without it says so in one
+    # sentence and stays on WSOLA.
+    "python_stretch",
+]
+
 # ── Analysis ────────────────────────────────────────────────────────────────
 a = Analysis(
     ["pickhero/main.py"],

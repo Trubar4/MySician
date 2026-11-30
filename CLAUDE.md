@@ -102,7 +102,7 @@ the file records it. Read these first; they are what to check before building an
 |---|---|
 | **18x** | **Absence of evidence is not evidence.** The commonest thing in this signal path is nothing at all -- no pitch, no window, no strike. A rule may acquit on silence and may never convict on it. `chord_verify` marks a string wrong only on positive evidence of a WRONG pitch; the rescue only ever acquits; a drained verdict abstains from both sides of every count. |
 | **15x** | **One plan, many readers.** Two pieces of code answering one question come to answer it differently, and the one that decides is never the one that does the work. Found at the repeats, the transpose, the shifted keys, the per-song settings, the capability check against the permission check, `FRAME_BUDGET_MS` defined twice. The fix is always one implementation, never two that agree today. |
-| **12x** | **A tool that measures itself.** Every single time, the tell was a CONTROL that came back wrong -- a damped take gaining notes, a known-good song reading 16 %, a sweep gated on the very value it was testing, a margin filter switching itself off and looking like an improvement. Before believing any measurement, check that its control can still fail. |
+| **13x** | **A tool that measures itself.** Every single time, the tell was a CONTROL that came back wrong -- a damped take gaining notes, a known-good song reading 16 %, a sweep gated on the very value it was testing, a margin filter switching itself off and looking like an improvement, a drift read with the median where the span was the question. Before believing any measurement, check that its control can still fail -- and that the project has not already built the instrument. |
 | **10x** | **A feature that cannot be seen working is indistinguishable from one that does not work.** `D` wrote a file and said nothing. The automatic gate shipped inert. The sync source decided in secret. The help page drew three sections off the bottom edge. Three measurements in a row were taken of settings that were not on. Whatever it does, say it -- on the screen where it applies, in the words the log will use. |
 | **7x** | **Nothing inside the run-to-run spread is a finding.** On these machines a frame time swings by a factor of two in one condition; so does `frames_uneven_percent`. A single run of anything carries that, and a change has to clear it before it is a change. This rule was written down and then broken three times in the same session. |
 | **7x** | **Tested and used by nobody.** `system_pitch`, `PAPER`, `_mp3_plan`, `Tracked.bar_gap`, `_rest_hud_text`, `MIN_SYNC_SPAN_MS`, `_mp3_rate` -- each had a test, a docstring and no caller. Delete it with the rule it existed for, or it will be read as live. |
@@ -10572,3 +10572,105 @@ page and the sync panel -- so the one file every diagnosis in this project depen
 - **`pickhero.run_log` is named in `pickhero.spec`**: it is reached only from inside a function, so nothing in the static graph
   sees it, and `tests/test_spec.py` demands it for exactly that reason.
 - **`FRAME_BUDGET_MS` was defined twice**, same value, two comments -- one answer with two owners, found on the way past.
+
+## A Second Stretch Engine, And My Own Measurement Of It Was Wrong
+
+*"Wie können wir python-stretch-Entscheidung testen oder parallelbetrieb auf Mac zulassen?"* Both, and the answer to the first is that the
+instrument to test it with was already in the tree and I wrote my own instead.
+
+**`python-stretch` is the Signalsmith Stretch binding: one wheel, 75 kB on macOS arm64 and 96 kB on Windows, no compiler and no system
+library under it.** So a parallel install is about a hundred kilobytes on each laptop, which removes the only real objection to having both.
+`Shift+X` switches, the two copies are separate cache entries, and after the first build of each the key is a true instant A/B on one looped
+bar -- which is the only context the difference can be judged in.
+
+### The retraction first, because it reversed the recommendation
+
+A scratch script of mine read WSOLA's drift at **0.33 to 0.89 ms/s** and Signalsmith's at 0.03, and on that evidence I had a message written
+saying Signalsmith holds time 10-25x better and that WSOLA loses 214 ms over four minutes -- over `AUDIBLE_MS`. **Run through
+`tools/check_timestretch.py`, which this project has had for a year, WSOLA reads 0.006 to 0.110 ms/s.** Twenty-five times better than I
+reported, and in agreement with this file's own existing figure ("the spacing is off by 0.03 ms per second at worst -- 5 ms over three
+minutes").
+
+Two differences, and the first is the whole of it:
+
+- **I took the MEDIAN of the click gaps where the tool takes the MEAN.** WSOLA slides every window up to 6 ms to the place it best continues
+  the last -- which this file already records -- so individual clicks scatter and the median reads the TYPICAL gap rather than the total
+  span. "Does it keep time" is a question about the span, so the mean is the statistic and the median is not.
+- And I measured the target spacing from the un-stretched track's own measured spacing rather than from the nominal 500 ms, compounding two
+  measured quantities.
+
+**Twelfth time in this project that the measuring instrument needed measuring first, and the tell was the same as every other time: a control
+that disagrees.** The difference here is that the control was the project's own tool, sitting one `--engine` flag away, and I built a second
+answer to a question that already had one.
+
+### What the two engines really measure
+
+`tools/check_timestretch.py --engine both`, on the player's own takes:
+
+| | WSOLA | signalsmith |
+|---|---|---|
+| pitch, sustained chord | **−15 ct** (precision ±8) | **+0 ct** |
+| pitch, fast line and whole take | +3 ct | +0 ct |
+| drift at 90 % / 70 % / 50 % | +0.027 / +0.006 / **+0.110** ms/s | −0.001 / +0.002 / −0.001 |
+| length, every speed | exact | exact |
+| build at 80 % / 50 % (a 4:37 song) | **3.7 s / 5.7 s** | 6.1 s / 9.5 s |
+
+**Signalsmith is better on both axes and by amounts nobody can act on.** Fifteen cents is a sixth of a semitone and shows only on a
+sustained chord, where the overlap-add has most to do; 0.110 ms/s is 20 ms over three minutes. What is measurable the other way is the
+build: WSOLA is **1.6x faster**, and the recording is silent until it lands. So **the default stays WSOLA and this exists for the EAR** --
+a phase vocoder and an overlap-add smear differently, drums before guitars for one and a flutter on a strummed chord for the other, and no
+number here can rank those.
+
+**And the check tool has been failing at HEAD.** WSOLA's 0.110 ms/s at 50 % crosses its own fitted `ALLOWED_DRIFT_MS_PER_S` of 0.1, so it
+exits non-zero -- verified on a clean checkout, so it is not this work. Twenty milliseconds over three minutes is nothing in practice; what
+it says is that nobody had run the tool.
+
+### Four things the engine had to get right, each measured
+
+- **The length has to be exact**, because an unchanged length is what keeps every sync point, every offset and the whole sync map still
+  describing the file. The engine reports `outputLatency()` samples of ramp-up -- a constant **2646 samples, 60.0 ms, at every speed** -- so
+  the head is cut and the input is padded by `latency / factor` to pay for it. Measured at **+0 samples** on the player's own song and on a
+  click track at every speed.
+- **Padded with the mirrored tail, not with silence.** A phase vocoder's last analysis window straddles the end of its input, so zeros
+  cross-fade the copy into them: the final 60 ms comes back at **0.3 %** of the song's own level, and **more padding does not help** -- the
+  fade follows where the signal stopped, not where the buffer did. Fed the mirrored tail, the same frames read **44 %**. Everything past the
+  original length is discarded, so the mirror exists only to keep that window fed.
+- **One call, never blocks.** The binding is not stateful across calls, so bending the factor means processing in blocks and every boundary
+  carries its own fade-in: a steady sine in 1, 8 and 64 blocks comes back with **1, 10 and 61** frames under half the median envelope -- one
+  dropout per seam. So a VARYING rate stays WSOLA whatever is asked for, which costs nothing today because the sync correction warps the TAB
+  and no plan goes into the file any more.
+- **The HUD counts seconds while nothing can report a fraction.** One opaque call means the percentage would stand at 0 % for six to ten
+  seconds, which is what a frozen app looks like -- the fault this project has shipped five times. Not a special case for one engine: the
+  decode happens before the first report either way.
+
+### Four readers of one answer, and the fall-back is in one of them
+
+- **The cache key carries the engine**, or switching serves the other one's file -- which would make an A/B compare one engine with itself,
+  and is the fault the sync rate caused once already. **Only when it is not the default**, so every copy already cached on both laptops stays
+  valid: same rule as `song_tempo_factors` not storing 1.0.
+- **`_mp3_loaded_engine` and the one-entry memo compare it too.** Both engines are asked for the same length and both deliver it to the
+  sample, so a copy from the other engine looks like a fit on every other test there is. The cache on disk had the transpose right once while
+  this screen's memo did not; this is the same hole, closed before it was reported.
+- **`_stretch_engine()` is where an engine that is not installed falls back**, not the build. Falling back at the build would have the fit
+  check compare the engine that was asked for against the one that was used and rebuild the same copy for ever.
+- **An absent engine is one sentence, never an exception** -- and `available()` remembers the answer, because the fit check asks it every
+  frame and a FAILED import is not a dict lookup: it walks the whole import machinery again.
+
+### The spec's own rule passed on a mention in a comment
+
+The player chose requirements.txt and **not** the EXE, which `tests/test_spec.py` forbids: every third-party lazy import must be named in the
+spec or an .exe ships without it. So the spec now carries a **`NOT_BUNDLED`** list -- a decision written down rather than an omission, the
+same shape as ffmpeg's "deliberately NOT bundled" -- and the rule reads **the two lists** rather than searching the file's text.
+
+That closes a loophole the rule had all along: `f'"{name}"' not in spec` passes on a name that appears only in a comment, and "I mentioned
+it" is not "it is in the bundle". A package must now be in exactly one of the two lists, and `NOT_BUNDLED` is checked to contain only names
+that really are third-party lazy imports.
+
+### Two things the suite caught that reading would not have
+
+- **The length test could not fail.** A defensive zero-pad keeps the length exact whatever the head trim does, so the assertion passed with
+  the tail padding removed -- the ninth control in this project that could not contain the thing it was controlling for. What a dropped tail
+  really costs is the last tenth of a second of music, so that is what is asked about now, against the copy's own level.
+- **The help page paginated again**, for the fourth time: one added line put a block onto a second page at 1080, which is the player's own
+  screen. Two frame-timing keys that were a line each are one line now, with both labels and both values -- so no test of the wording had to
+  move, which is what says it is the same page rather than a shortened one.

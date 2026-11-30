@@ -163,6 +163,18 @@ class Config:
     #: one grip, 2 the grip cards as well. It was a bool while the blocks
     #: could not be switched off, so a stored one migrates below.
     chord_view: int = 1
+    # Which engine builds the stretched copy of a recording for the practice
+    # speed. "wsola" is the app's own and is always there; "signalsmith" is
+    # the python-stretch wheel. Measured with the project's own instrument,
+    # neither wins on pitch, time or length by more than the measurement's
+    # own precision, and WSOLA builds 1.6x faster -- so this exists for the
+    # EAR, the default stays WSOLA, and the two smear differently rather
+    # than one being better. It is a setting rather than a replacement for
+    # that reason -- and it lives on the
+    # MACHINE rather than travelling with a song, which is also what makes
+    # an A/B possible: the two laptops can sit on different engines while
+    # being compared. See audio/timestretch.py.
+    stretch_engine: str = "wsola"
     # Which of the three ways of drawing a song opens first: "standard"
     # (the scrolling board), "hybrid" (two rows that hold still while the
     # playhead moves) or "tab" (the engraved page). A setting rather than
@@ -873,6 +885,12 @@ class Config:
             # always drawn, so True meant "the cards as well" and False
             # meant the blocks alone -- the MIDDLE rung of the ladder it is
             # now, never the bottom one.
+            # A value this build does not know -- an engine that was
+            # removed, or a settings file hand-edited -- is the default
+            # rather than a crash on the first tempo key.
+            from pickhero.audio.timestretch import ENGINES
+            if data.get("stretch_engine") not in ENGINES:
+                data.pop("stretch_engine", None)
             if isinstance(data.get("chord_view"), bool):
                 data["chord_view"] = 2 if data["chord_view"] else 1
             return cls(

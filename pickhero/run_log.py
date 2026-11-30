@@ -372,6 +372,19 @@ def write(fh, screen) -> None:
     fh.write(f"mp3_worst_pull_ms\t{screen._worst_sync_pull_ms:.0f}\n")
     fh.write(f"mp3_snaps\t{screen._mp3_snaps}\n")
     fh.write(f"mp3_leads\t{'yes' if screen._mp3_led else 'no'}\n")
+    # Which engine built the copy that is playing, and the setting beside it
+    # where they differ -- an engine that is set and not installed falls back
+    # to WSOLA, and a log naming only one of the two cannot say which of
+    # those happened. Nothing is built at full speed and the written tuning,
+    # so "original" is a third state rather than a missing answer.
+    engine = screen._stretch_engine()
+    wanted = getattr(screen._config, "stretch_engine", engine)
+    built = (screen._mp3_loaded_engine
+             if screen._mp3_loaded_build is not None
+             and abs(screen._mp3_loaded_build - 1.0) > 1e-6
+             else "original (nothing built)")
+    fh.write(f"mp3_stretch_engine\t{built}"
+             + (f"\tset to {wanted}" if wanted != engine else "") + "\n")
     if screen._mp3_not_advancing:
         fh.write("mp3_not_advancing\tyes\tthe recording's own position "
                  "stopped moving, so it was not allowed to lead\n")

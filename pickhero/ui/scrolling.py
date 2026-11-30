@@ -1420,6 +1420,19 @@ class PlayingScreen:
         # answer it -- a pitch shift leaves the length exactly alone, which
         # is the whole point of it.
         self._mp3_loaded_source_transpose: int = 0
+        # And which ENGINE built it. Nothing else can say: both engines are
+        # asked for the same length and both deliver it to the sample, which
+        # is the whole point of them -- so a copy from the other engine looks
+        # like a fit on every other test. The cache on disk has it right
+        # (`timestretch.cache_name` hashes the engine); it is this screen's
+        # own memo that would not, which is exactly what went wrong for the
+        # transpose once already.
+        self._mp3_loaded_engine: str = timestretch.DEFAULT_ENGINE
+        # When the running build started, so the HUD can show a number that
+        # MOVES while nothing can report a fraction. Signalsmith is one
+        # opaque call, so its percentage would stand at 0 % for six to ten
+        # seconds -- which is what a frozen app looks like.
+        self._mp3_stretch_since = 0.0
         # The first of the two places the player lines the recording up at,
         # as (song ms, offset ms). Not remembered across songs: it describes
         # one act of syncing, not a setting.
@@ -2655,6 +2668,12 @@ class PlayingScreen:
                 self._toggle_backing()
             else:
                 self._toggle_guide_track()
+        elif event.key == pygame.K_x and shift_held(event):
+            # Tested BEFORE the plain X below, which lowers the noise gate:
+            # an `elif` chain is read in order, so a shifted key placed after
+            # its unshifted twin is never reached -- which is how the chord
+            # view once shipped inert.
+            self._toggle_stretch_engine()
         elif event.key == pygame.K_x:
             self._take_gate_by_hand()
             self.set_noise_gate_db(self._noise_gate_db - 5)
@@ -5796,7 +5815,15 @@ class PlayingScreen:
             # the state that needs no explaining. Appearing IS the signal.
             [("W: Wait on", on)]
             if self._wait_mode else []
-        ) + ([("Q: Simple on", on)] if self._simplified else [])
+        ) + ([("Q: Simple on", on)] if self._simplified else []) + (
+            # The same rule as W and Q beside it: an entry that would say
+            # "wsola" on every song ever played is the wallpaper this footer
+            # was cut down to remove, and the default is the state that needs
+            # no explaining. Appearing IS the signal -- and this footer has
+            # already cost a row of music once by wrapping to a second line.
+            [(f"Shift+X: Stretch {self._stretch_engine()}", on)]
+            if self._stretch_engine() != timestretch.DEFAULT_ENGINE else []
+        )
 
     def _simplify_help(self) -> str:
         """What Q is set to AND what it is worth on this song."""
@@ -8221,11 +8248,18 @@ class PlayingScreen:
                 "Y: timing report — which timing problem you actually have",
                 "Shift+Y: save the raw measurements as a CSV",
                 "D: save a full run log (what every strike did)",
-                ("Z: vsync", getattr(self._config.display, "vsync_outcome",
-                                     "off")),
-                ("Shift+Z: steady frame pacing",
-                 "on" if getattr(self._config.display, "steady_pace", False)
-                 else "off"),
+                # The two frame-timing keys on ONE line, which is how there
+                # is room for Shift+X below without this page growing a
+                # second one. They are the same subject and both values are
+                # still here; a page that paginates is not a page that may
+                # be filled without measuring, and this one has been filled
+                # past its edge three times.
+                ("Z: vsync   Shift+Z: steady frame pacing",
+                 getattr(self._config.display, "vsync_outcome", "off") + " / "
+                 + ("on" if getattr(self._config.display, "steady_pace",
+                                    False) else "off")),
+                ("Shift+X: which engine stretches the recording",
+                 self._stretch_engine()),
                 ], "small"),
 
                 ("Shift+D: every run of this song", [
@@ -9237,6 +9271,7 @@ class PlayingScreen:
             # source never counts as fitting, and the app rebuilds a copy of
             # a song that needed none.
             self._mp3_loaded_build = 1.0
+            self._mp3_loaded_engine = self._stretch_engine()
             self._mp3_note = ""
         else:
             # Named rather than swallowed: a file that has been moved or
@@ -9483,6 +9518,48 @@ class PlayingScreen:
         getter = getattr(self._config, "mp3_corrections_for", None)
         return getter(self._song_key) if getter else []
 
+    def _stretch_engine(self) -> str:
+        """The engine that will really build, which is not always the one set.
+
+        One reader, because four things ask: the fit check, the memo in
+        front of the cache, the build itself and the HUD. An engine that is
+        set and not installed falls back here rather than at the build --
+        otherwise the fit check would compare the engine that was asked for
+        against the one that was used and rebuild the same copy for ever.
+        """
+        wanted = getattr(self._config, "stretch_engine",
+                         timestretch.DEFAULT_ENGINE)
+        if timestretch.available(wanted):
+            return timestretch.DEFAULT_ENGINE
+        return wanted
+
+    def _toggle_stretch_engine(self) -> None:
+        """Shift+X: the other engine, and the recording is rebuilt by it.
+
+        A true A/B needs no wait after the first time: the two copies are
+        separate cache entries (`timestretch.cache_name` hashes the engine),
+        so once each has been built the key swaps them instantly on a looped
+        bar -- which is the only way to hear the difference in the context
+        the engine is actually used in.
+        """
+        here = getattr(self._config, "stretch_engine",
+                       timestretch.DEFAULT_ENGINE)
+        order = list(timestretch.ENGINES)
+        if here not in order:
+            here = timestretch.DEFAULT_ENGINE
+        other = order[(order.index(here) + 1) % len(order)]
+        why = timestretch.available(other)
+        if why:
+            # Not a switch and not silence: the engine is a wheel that may
+            # simply not be there, and the sentence says which.
+            self._say(f"Stretch: {other} — {why}")
+            return
+        self._config.stretch_engine = other
+        self._config.save()
+        self._say(f"Stretch engine: {other}"
+                  + ("" if self._mp3_player is None or self._mp3_muted
+                     else " — rebuilding the recording"))
+
     def _mp3_build_tempo(self) -> float:
         """What `timestretch.build` has to be asked for.
 
@@ -9509,6 +9586,8 @@ class PlayingScreen:
         if abs(self._mp3_player.time_scale - self._mp3_scale()) >= 1e-6:
             return False
         if self._mp3_loaded_source_transpose != self._transpose:
+            return False
+        if self._mp3_loaded_engine != self._stretch_engine():
             return False
         if self._mp3_loaded_build is None:
             # A source this screen did not load itself. All that is known is
@@ -9549,12 +9628,14 @@ class PlayingScreen:
             self._mp3_player.set_source(self._mp3_path(), self._mp3_scale())
             self._mp3_loaded_build = wanted
             self._mp3_loaded_source_transpose = self._transpose
+            self._mp3_loaded_engine = self._stretch_engine()
             return
         if self._mp3_stretch_matches(self._mp3_stretch_done, wanted):
             self._mp3_player.set_source(self._mp3_stretch_done[2],
                                         self._mp3_scale())
             self._mp3_loaded_build = wanted
             self._mp3_loaded_source_transpose = self._transpose
+            self._mp3_loaded_engine = self._stretch_engine()
             return
         if self._mp3_stretch_matches(self._mp3_stretch_failed, wanted):
             return                             # already said so on screen
@@ -9563,7 +9644,7 @@ class PlayingScreen:
         self._start_mp3_stretch(wanted)
 
     def _mp3_stretch_matches(self, entry, tempo: float) -> bool:
-        """Whether a build belongs to this recording, this speed AND this tuning.
+        """Whether a build belongs to this recording, speed, tuning AND engine.
 
         The tuning is the third of the three and was missing: a copy built at
         +2 was handed straight back for the written tuning, and the other way
@@ -9573,7 +9654,10 @@ class PlayingScreen:
         """
         if not entry or entry[0] != tempo or entry[1] != self._mp3_path():
             return False
-        return (entry[3] if len(entry) > 3 else 0) == self._transpose
+        if (entry[3] if len(entry) > 3 else 0) != self._transpose:
+            return False
+        return (entry[4] if len(entry) > 4
+                else timestretch.DEFAULT_ENGINE) == self._stretch_engine()
 
     def _start_mp3_stretch(self, tempo: float) -> None:
         """Build the stretched copy off the game loop."""
@@ -9582,6 +9666,8 @@ class PlayingScreen:
             return
         self._mp3_stretch_wanted = tempo
         self._mp3_stretch_progress = 0.0
+        self._mp3_stretch_since = time.perf_counter()
+        engine = self._stretch_engine()
         # The recording moves with the player: a tab in Drop C played on a
         # Drop D guitar sounds a tone higher, so the backing has to. Pitch
         # shifting preserves the LENGTH exactly, so every sync point, the
@@ -9601,9 +9687,10 @@ class PlayingScreen:
         def work() -> None:
             try:
                 built = timestretch.build(Path(path), tempo, cache_dir,
-                                          report, semitones=semitones)
+                                          report, semitones=semitones,
+                                          engine=engine)
                 self._mp3_stretch_done = (tempo, path, str(built),
-                                          semitones)
+                                          semitones, engine)
             except timestretch.Cancelled:
                 pass                          # the speed moved on; not a fault
             except Exception as exc:
@@ -9613,7 +9700,7 @@ class PlayingScreen:
                 self._mp3_stretch_failed = (
                     tempo, path,
                     f"cannot be slowed down ({type(exc).__name__}) — "
-                    f"convert it to OGG or WAV", semitones)
+                    f"convert it to OGG or WAV", semitones, engine)
             finally:
                 self._mp3_stretch_wanted = None
 
@@ -11410,8 +11497,17 @@ class PlayingScreen:
                 what = "to this tuning"
             else:
                 what = f"to {int(self._tempo_factor * 100)} % speed"
-            return (f"Audio: fitting {what} "
-                    f"— {self._mp3_stretch_progress:.0%} — {name}")
+            # Elapsed seconds while nothing can report a fraction, which
+            # is not a special case for one engine: the decode happens
+            # before the first report either way, and Signalsmith is ONE
+            # opaque call that cannot report at all. A percentage standing
+            # at 0 % for ten seconds is what a frozen app looks like.
+            if self._mp3_stretch_progress > 0.0:
+                how = f"{self._mp3_stretch_progress:.0%}"
+            else:
+                waited = max(0.0, time.perf_counter() - self._mp3_stretch_since)
+                how = f"{waited:.0f} s"
+            return f"Audio: fitting {what} — {how} — {name}"
         # No rate here. It used to print the first sync segment's rate and
         # offer Shift+S, which was two lies in eight characters: the rate is
         # a CONSEQUENCE of the stored points rather than something that key
