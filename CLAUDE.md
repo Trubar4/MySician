@@ -10615,11 +10615,38 @@ answer to a question that already had one.
 | length, every speed | exact | exact |
 | build at 80 % / 50 % (a 4:37 song) | **3.7 s / 5.7 s** | 6.1 s / 9.5 s |
 
-**Signalsmith is better on both axes and by amounts nobody can act on.** Fifteen cents is a sixth of a semitone and shows only on a
-sustained chord, where the overlap-add has most to do; 0.110 ms/s is 20 ms over three minutes. What is measurable the other way is the
-build: WSOLA is **1.6x faster**, and the recording is silent until it lands. So **the default stays WSOLA and this exists for the EAR** --
-a phase vocoder and an overlap-add smear differently, drums before guitars for one and a flutter on a strummed chord for the other, and no
-number here can rank those.
+**Signalsmith is better on both of those axes and by amounts nobody can act on.** Fifteen cents is a sixth of a semitone and shows only on
+a sustained chord, where the overlap-add has most to do; 0.110 ms/s is 20 ms over three minutes. What is measurable the other way is the
+build: WSOLA is **1.6x faster**, and the recording is silent until it lands.
+
+**And "on both axes" was two axes out of three, which is the half of the comparison I had not measured.** The third is the TRANSIENT, and
+there the order reverses. Both engines over the whole of each of the player's six recordings at 60 %, then window by window: the copy's own
+short-time RMS envelope against the original's, warped onto the copy's timeline -- a flutter on a strummed chord and a smeared kick IS that
+number.
+
+| median over the song's windows | WSOLA | signalsmith | worst window |
+|---|---|---|---|
+| Godsmack, "Awake" | **0.95-1.55 dB** | 3.93-5.38 | 0:30, **4.1 dB apart** |
+| Thunder, "Love Walked In" | **0.78-1.25** | 3.35-4.01 | 0:45, 3.0 |
+| What's Up | 1.29-1.51 | 4.04-4.24 | 0:30, 3.0 |
+| Kid Rock | 0.66-1.01 | 2.76-3.04 | 1:30, 2.0 |
+| Born To Be My Baby | 0.71-1.03 | 1.98-3.00 | 0:15, 2.0 |
+| I'd Die For You | 0.77-0.87 | 2.13-2.47 | 0:30, 1.7 |
+
+**Signalsmith deviates 1 to 4 dB further on every song and in every window**, which is the phase vocoder's own trade: it keeps pitch and
+time by rebuilding the signal, and a rebuilt attack is a softer attack. So the two engines are not better and worse, they are **wrong in
+different places** -- WSOLA flutters and holds the hit, Signalsmith holds the pitch and softens it -- which is why **the default stays WSOLA
+and this exists for the EAR**, and why no number here can rank them.
+
+- **The metric is one-sided and says so.** It measures fidelity to the original's envelope, which WSOLA wins by construction, since it lays
+  the original's own waveform down rather than resynthesising it. What it cannot see is the comb and phasiness that copying costs, which is
+  the very thing a vocoder exists to avoid. **So the measurement names the PASSAGE and never the winner.**
+- **Which is what it was for.** The largest divergence picks the stretch worth looping, and the song with the best sync wins the tie: Thunder
+  bars 15-18, where Godsmack is one dB-hundredth better and carries this file's known-bad listening map, so its loop would land on different
+  music from the bars it names.
+- **The t=0 window of every song reads 7 to 11 dB and is an artefact, not a finding.** A 15-second window that opens in an intro's silence
+  has an envelope RATIO blowing up on near-nothing, and an RMS gate over the whole window does not catch it. Discounted by reading, which is
+  the cheapest control there is.
 
 **And the check tool has been failing at HEAD.** WSOLA's 0.110 ms/s at 50 % crosses its own fitted `ALLOWED_DRIFT_MS_PER_S` of 0.1, so it
 exits non-zero -- verified on a clean checkout, so it is not this work. Twenty milliseconds over three minutes is nothing in practice; what

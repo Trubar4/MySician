@@ -103,20 +103,32 @@ BLOCK = 1 << 15
 #:     build at 80 %                3.7 s        6.1 s   (on a 4:37 song)
 #:     build at 50 %                5.7 s        9.5 s
 #:
-#: **Signalsmith is measurably better on both axes and by amounts nobody
-#: can act on.** 15 cents is a sixth of a semitone and shows only on a
-#: sustained chord, where WSOLA's overlap-add has most to do; 0.110 ms/s is
-#: 20 ms over three minutes, far under `AUDIBLE_MS` -- though it does cross
-#: that tool's own fitted threshold at 50 %, which it has been doing at HEAD
-#: for a while because nobody had run it. What is measurable the other way
-#: is the build: WSOLA is 1.6x faster, and the recording is silent until it
-#: lands.
+#: **Signalsmith is measurably better on both of those axes and by amounts
+#: nobody can act on.** 15 cents is a sixth of a semitone and shows only on
+#: a sustained chord, where WSOLA's overlap-add has most to do; 0.110 ms/s
+#: is 20 ms over three minutes, far under `AUDIBLE_MS` -- though it does
+#: cross that tool's own fitted threshold at 50 %, which it has been doing
+#: at HEAD for a while because nobody had run it. What is measurable the
+#: other way is the build: WSOLA is 1.6x faster, and the recording is silent
+#: until it lands.
 #:
-#: **So this exists for the EAR and the default stays WSOLA.** A phase
-#: vocoder and an overlap-add smear differently -- drums before guitars for
-#: one, a flutter on a strummed chord for the other -- and no number here
-#: can rank those. Shift+X is how the player decides, on a looped bar, with
-#: both copies already cached.
+#: And those were two axes out of three. The third is the TRANSIENT, and
+#: there the order reverses: over the whole of six of the player's own
+#: recordings at 60 %, the copy's short-time RMS envelope against the
+#: original's warped onto its timeline, Signalsmith deviates by
+#: **1 to 4 dB more, on every song and in every window** (medians 2.0-5.4 dB
+#: against WSOLA's 0.7-1.6). That is the vocoder's own trade -- it keeps
+#: pitch and time by rebuilding the signal, and a rebuilt attack is a softer
+#: attack. The metric is one-sided and cannot be read as a verdict: it
+#: measures fidelity to the original's envelope, which copying waveform
+#: wins by construction, and is blind to the comb and phasiness that
+#: copying costs. See CLAUDE.md for the per-song table.
+#:
+#: **So this exists for the EAR and the default stays WSOLA.** The two are
+#: not better and worse, they are wrong in different places -- WSOLA
+#: flutters and holds the hit, Signalsmith holds the pitch and softens it --
+#: and no number here can rank those. Shift+X is how the player decides, on
+#: a looped bar, with both copies already cached.
 #:
 #: A warning with it, because it cost a wrong conclusion on the way here: a
 #: scratch script of mine read WSOLA's drift as 0.33-0.89 ms/s by taking the
