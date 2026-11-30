@@ -475,9 +475,11 @@ AUDIO_CLOCK_SLACK_MS = 25.0
 # really passed. 10 % is sixteen times the 0.61 % being chased -- so an error
 # that has already accumulated is gone in a few seconds -- and at 60 fps it
 # is 1.7 ms a frame, well under the one callback block the measurement is
-# quantised to. It is deliberately more generous than SYNC_PULL_FRACTION:
-# there the pull moves the PICTURE and has to stay invisible, here it moves
-# only the arithmetic that places a strike.
+# quantised to. That is the whole argument, and it stands on its own: this
+# was first justified as "more generous than SYNC_PULL_FRACTION", which is
+# no longer true (that pull was later raised to 15 %) and was never load
+# bearing -- the two are fitted against different measurements and neither
+# bounds the other.
 AUDIO_CLOCK_PULL_FRACTION = 0.10
 #: A frame whose two clocks disagree by more than this about how long the
 #: frame was did not measure a frame -- it measured a GAP. The sample counter

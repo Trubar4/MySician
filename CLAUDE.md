@@ -89,6 +89,41 @@ onset_detector.set_threshold(0.3)  # adjust based on testing
   rebuilt at the resolved rate
 - Noise gate: ignore buffers below configurable dB level
 
+## What This Project Keeps Learning
+
+Everything below this section is the EVIDENCE: about 390 short chapters, one per fault, each carrying the measurement that
+settled it and the constant it fitted. They are kept because this project does not ship a threshold it cannot re-fit, and a
+number is worth nothing without the take it came from.
+
+**This section is the part that generalises.** Each line is a fault that has now been made more than once, with how many times
+the file records it. Read these first; they are what to check before building anything.
+
+| how often | the lesson |
+|---|---|
+| **18x** | **Absence of evidence is not evidence.** The commonest thing in this signal path is nothing at all -- no pitch, no window, no strike. A rule may acquit on silence and may never convict on it. `chord_verify` marks a string wrong only on positive evidence of a WRONG pitch; the rescue only ever acquits; a drained verdict abstains from both sides of every count. |
+| **15x** | **One plan, many readers.** Two pieces of code answering one question come to answer it differently, and the one that decides is never the one that does the work. Found at the repeats, the transpose, the shifted keys, the per-song settings, the capability check against the permission check, `FRAME_BUDGET_MS` defined twice. The fix is always one implementation, never two that agree today. |
+| **12x** | **A tool that measures itself.** Every single time, the tell was a CONTROL that came back wrong -- a damped take gaining notes, a known-good song reading 16 %, a sweep gated on the very value it was testing, a margin filter switching itself off and looking like an improvement. Before believing any measurement, check that its control can still fail. |
+| **10x** | **A feature that cannot be seen working is indistinguishable from one that does not work.** `D` wrote a file and said nothing. The automatic gate shipped inert. The sync source decided in secret. The help page drew three sections off the bottom edge. Three measurements in a row were taken of settings that were not on. Whatever it does, say it -- on the screen where it applies, in the words the log will use. |
+| **7x** | **Nothing inside the run-to-run spread is a finding.** On these machines a frame time swings by a factor of two in one condition; so does `frames_uneven_percent`. A single run of anything carries that, and a change has to clear it before it is a change. This rule was written down and then broken three times in the same session. |
+| **7x** | **Tested and used by nobody.** `system_pitch`, `PAPER`, `_mp3_plan`, `Tracked.bar_gap`, `_rest_hud_text`, `MIN_SYNC_SPAN_MS`, `_mp3_rate` -- each had a test, a docstring and no caller. Delete it with the rule it existed for, or it will be read as live. |
+| **5x** | **Whichever variable just moved gets the blame.** The frame cost was explained by the build, then the laptop, then the microphone; two of the three were refuted and the third was the one dismissed first. When two things moved, neither is the cause yet. |
+| **5x** | **A threshold nobody fitted will one day answer the opposite of the measurement it is made of.** `check_song_sync.py` printed "in sync" at 2.9 s against a guessed 3 s while measuring -1.08 %. Every constant in this project names what fitted it, or says that nothing did. |
+| **4x** | **A number is only readable next to what it is a number of.** Strikes heard beside notes credited. The practice speed beside a take. The suggested gate beside the percentage of audio the old one discarded. The view and the window size beside a frame time. A percentage on its own cannot be debugged. |
+| **4x** | **A constant that changes nothing is a constant nobody can calibrate.** `onset_min_interval_ms` lasted an hour; the 80 ms hit window, the shorter chord card, the lowered `MIN_WINDOW_MS` and the DTW map were all built, measured and thrown away. Measuring away a candidate fix is half the value of measuring at all. |
+| **5x** | **A rule applied in one of the two places it belongs will be found again from the other side.** `shift_held` reached ten shortcuts and not the song list. The spike filter reached the listening and not the bar map. The footer wrap reached the playing screen and not the song list. Raising `SYNC_PULL_FRACTION` reached the constant and not the four chapters and one code comment that quote it. Close the class, not the instance. |
+| **4x** | **A status message must not outlive its situation**, and a setting under test must be readable AT the moment the measurement is taken. |
+| **3x** | **Anything reachable only from a shell does not exist on the machine that needs it most.** The merge tool in `tools/`, the ffmpeg fetch, the songs folder -- all three had to move into the app, because the laptop that needs them has only the .exe. |
+| **2x** | **A fixture that cannot contain the thing it controls for passes on anything.** A string/fret pairing that never met, a Nyquist test at a rate where nothing could alias, a 16 ms frame lateness under the floor it was meant to cross. Break the code on purpose; if the test still passes, the test is the bug. |
+
+Two more that are stated once and are load-bearing everywhere:
+
+- **Correct the cheap side.** A recording's clock is in the sound card and can only be bent by seeking, which is audible; the
+  picture can be pulled a fraction of a millisecond a frame and nobody sees it. Every sync decision in this project follows from
+  that one asymmetry.
+- **Two halves, and only one has to be cheap.** Learning a song may use the network, ML and a GPU; playing it must use none of
+  the three and must keep a frame budget sixty times a second. Most arguments about "no ML" and "offline-first" dissolve once it
+  is clear which half is being talked about -- see the section above.
+
 ## Which Input Of The Interface The Guitar Is In
 
 `_audio_callback` was written to downmix every channel "so the guitar is picked up no matter which interface input (1 or 2) it is plugged
@@ -1234,8 +1269,8 @@ a piece of the truth, and the line between two of them is the least that can be 
   pulled by a fraction of a millisecond a frame and nobody sees it. **Correct the cheap side** — and that inverts what this app did, which was
   to seek the recording whenever it drifted 90 ms from a tab that was itself wrong.
 - **So while the recording sounds, IT keeps time** (`_mp3_leads`) and `_follow_recording` pulls the song clock towards `song_at(recording)`.
-  The pull is limited to `SYNC_PULL_FRACTION` (5 %) of the time that really passed, which is five times the authority needed to track a 1 %
-  mismatch and far too slow to see; past `SYNC_SNAP_MS` (1.5 s) it jumps, because that is not drift but a seek or a loop turn.
+  The pull is limited to `SYNC_PULL_FRACTION` (15 %) of the time that really passed, which is fifteen times the authority needed to track a
+  1 % mismatch and still about one pixel a frame; past `SYNC_SNAP_MS` (1.5 s) it jumps, because that is not drift but a seek or a loop turn.
   `Mp3Player.update(correct=False)` says the recording is not to be touched, and the pull carries the audio anchor and
   `matcher.audio_offset_ms` with it — moving song time without them would put every strike out by the whole correction, 2.6 s by the end of
   that song.
@@ -1868,352 +1903,105 @@ press lands at the far end. The 95 % the player saw is the one frame that render
   unfixed code, which is the only thing that makes it worth having.
 - The scroll factor gets the same gate. It is the same fault, and two answers to one question is how this project has been bitten before.
 
-## Two Complaints Pulling On One Knob — And It Was Never One Fault
+## Two Complaints Pulling On One Knob, And Four Explanations That Were Wrong
 
-"Bei schnelleren Songs wie I'd die for you oder Love walked in wird das Bild irgendwie unscharf und ich kann Töne kaum erkennen." Written
-down before anything was built, because the first measurement said the obvious fix is the one that makes the OTHER complaint worse.
+*"Bei schnelleren Songs wird das Bild unscharf und ich kann Töne kaum erkennen"* -- after *"die Noten sind zu dicht"* the week
+before. Two days went on this and the result is worth more than the fixes: **the complaint was never the frame pacing.** What
+survives is the trade, one real drawing bug, two switches, and five refuted explanations.
 
-**The same player, the same week, asked for opposite things from `+`/`-`:**
+**The knob cannot answer both, and that still holds.** Measured on the player's own tracks:
 
 | | px/s | smear at 60 Hz | the notes |
 |---|---|---|---|
-| `-` (0.8x) | 172 | 2.9 px | **denser** — the complaint before this one |
+| `-` 0.8x | 172 | 2.9 px | **denser** -- the complaint before this one |
 | 1.0x | 275 | 4.6 px | |
-| `+` (1.5x) | 412 | 6.9 px | further apart |
-| `+` (2.5x) | 683 | **11.4 px** | furthest apart |
+| `+` 1.5x | 412 | 6.9 px | further apart |
+| `+` 2.5x | 683 | 11.4 px | furthest apart |
 
-So "the notes are too dense" wants `+` and "the picture is unsharp" wants `-`. **The knob cannot answer both**, and any fix that only moves
-it trades one report for the other. That finding stands. What did not stand is the assumption underneath it: that one cause was behind one
-sentence.
+Separation and smear are the SAME number in pixels, which is why he reports 1.5x as readable and worse at once. On the sheet
+that trade dissolves, because there is no hit line -- see "A Sheet Has No Hit Line" below.
 
-**Then the player's own machine was measured**, which is what this chapter had been waiting for. Two run logs (`D`), one per song, from
-build `400ac736` on 1920x1080 at 60 Hz on Intel integrated graphics:
+**And `-` does not reduce crowding at all**: the head is sized WITH the speed, so slower notes are smaller notes and the ratio
+that decides whether two heads touch barely moves (47 crowded pairs at 0.6x, 47 at 1.0x on Thunder's lead).
 
-| | Thunder, "Love Walked In" | Bon Jovi, "I'd Die For You" |
-|---|---|---|
-| `frame_ms_median` | **19.9 ms** | **19.6 ms** |
-| `frame_ms_worst_tenth` | 22.6 ms | 22.2 ms |
-| `frames_over_budget_percent` | **95** | **93** |
-| `clock_ratio` | 1.0000 | 1.0000 |
-| `frames_measured` | 3600 | 3600 |
+### The one real bug: the fret number was behind the next note
 
-**The machine draws about 51 frames a second, not 60**, on both songs alike, and `record_frame_ms` samples the WORK before `clock.tick(60)`
-pads it — so this is the drawing, not the wait. `clock_ratio 1.0000` says the app's clock is exact to four places, which rules out the other
-half of this project's oldest lesson: nothing is being lost, everything is being drawn slowly. On an unsynced 60 Hz panel roughly one frame
-in five is then shown twice, at no fixed interval, and the smear per shown frame is `v / 51` rather than `v / 60`.
+`_draw_notes` drew head-then-number per note, so the following head landed on the number already painted -- in a fast run on one
+string that is every number but the last. Heads in one pass, numbers in a second. **Asserted as the ORDER the surface is painted
+in**, because a pixel count cannot say whether the white it found belongs to the covered number or to the neighbour, and a first
+version of the test passed on the broken code for exactly that reason.
 
-**That is a constant, and a constant cannot pick out two songs.** So the tracks the logs actually name — `notes_written` 1819 is Thunder's
-lead, 746 is Bon Jovi's distortion guitar — were measured against a song the player has never once complained about:
+Measured per track, counting only pairs on ONE string (a head is never taller than its lane, so notes on different strings cannot
+touch however busy the screen looks):
 
-| track | px/s | head | smear at 51 Hz | onsets in its densest 2 s |
-|---|---|---|---|---|
-| Kid Rock lead — **never complained about** | **384** | 58 px | 7.5 px | 10 |
-| **Thunder lead** | **384** | 63 px | 7.5 px | 20 |
-| **Bon Jovi distortion** | 432 | 42 px | 8.5 px | 18 |
-
-**Kid Rock's lead and Thunder's lead scroll at the identical 384 px/s**, with the identical smear, on the identical machine. One reads, one
-does not. Persistence blur is real and is measured above, but it is NOT what selects these two songs, and the table this chapter opened with
-would have sent the next session to the scroll speed for the rest of the week.
-
-**What separates them is what happens on ONE STRING**, which is the only place two heads can actually collide — a head is never taller than
-its lane, so notes on different strings cannot touch however busy the screen looks:
-
-| track | pairs on one string | closer than a head | the worst one | fret numbers part-covered |
-|---|---|---|---|---|
-| **Thunder lead** | 1813 | 47 (2.6 %) | **24.6 px on a 63 px head** | **41 — and 22 of them inside five seconds from 3:52** |
-| Bon Jovi distortion | 740 | 3 (0.4 %) | 32.7 px on a 42 px head | **0** |
-| Kid Rock lead | 484 | 20 (4.1 %) | 51.4 px on a 58 px head | 5 |
-
-**The count does not discriminate — Kid Rock crowds its heads MORE often than Thunder does.** The severity does: Thunder's worst pair overlaps
-by 61 % of a head where Kid Rock's overlaps by 11 %, and Thunder puts 22 of them in one run. And the Thunder log stops at
-`reached_ms 229084`, three seconds before that run begins.
-
-**So one sentence was two faults, and only one of them is the one that was fixed here:**
-
-- **The fret number was behind the next note.** `_draw_notes` drew head-then-number for each note in turn, so the following head landed on the
-  number already painted. In a fast run on one string that is every number but the last. Heads are drawn in one pass and numbers in a second
-  now — no geometry changed, no look-ahead was spent, and the `+`/`-` trade at the top of this chapter is untouched. It is asserted as the
-  ORDER the surface is painted in: a pixel count cannot say whether the white it found belongs to the covered number or to the neighbour
-  sitting in the same few pixels, and a first version of the test passed on the broken code for exactly that reason.
-- **The pacing ignores its own tail on purpose.** `_spacing_percentile(10.0)` means a tenth of every song is by construction tighter than the
-  head it is given. That is the right call for the look-ahead — a couple of freak-close notes must not set the pacing for everything else —
-  but it means the fault above lives in the tail the percentile deliberately ignores, which is precisely where a solo lives.
-- **Bon Jovi is NOT this fault.** Zero of its numbers were covered. It is the fastest scroller measured on this machine and it carries the
-  smallest head — 432 px/s on a 42 px head whose two-digit number is 40 px wide — so its number is both the smallest and the fastest-moving
-  in the collection. That one is the frame rate, and the frame rate is not fixed yet.
-
-**What is still open, and it is the bigger of the two.** 19.7 ms a frame is the shared cause behind both songs and every other one; it simply
-only becomes visible when the music asks for about ten notes a second, which is what both named songs do and what Kid Rock's lead (five a
-second) does not. `App.run` calls `set_mode` without `vsync=1` and pads with a SOFTWARE `clock.tick(60)`, so the panel and the app beat
-against each other on top of it. Nothing here has established WHAT costs the 19.7 ms, and the draw path has changed by 338 lines since the
-build these logs came from — chord cards are drawn every frame now — so **the first move is a fresh `D` on the current build, not a guess.**
-
-**Measured AGAIN, and it turned out to be a second COMPUTER rather than a second build.** The player has two laptops and the run logs
-came from both, which is what made the numbers look like a fix:
-
-| | NB1 — Intel Graphics, 1920x1080 at 60 Hz | NB2 — Iris Xe, 1920x1200 at **59 Hz** |
-|---|---|---|
-| `frame_ms_median` | 19.9 / 19.6 ms | **4.2 / 4.3 ms** |
-| `frames_over_budget_percent` | 95 / 93 | **0** |
-| delivered | ~51 a second | 2497 frames in 41.3 s = **60.5** |
-
-A first reading blamed the cheap frames on the microphone — every NB2 run had the gate closed on everything, and `_draw_notes` asks the
-matcher for a verdict per visible note per frame. **That was wrong**, and it is written down because it was nearly built on: the two sets
-differ by MACHINE, and Iris Xe against the older integrated part is the whole four-fold difference. There is nothing to find in the audio
-path.
-
-**And the machine that makes its frames still has the complaint**, which is the finding that matters. NB2 draws in 4.2 ms of a 16.7 ms
-budget, delivers a clean 60, and the player still reports smearing at 1.0x and slight juddering at 0.6x. So making the drawing cheaper
-cannot be the answer: on Thunder's lead at 1.0x the smear is 7.5 px at NB1's 51 frames and 6.5 px at 60 — **the entire prize for fixing
-the frame cost is 13 %**, and NB2 has already collected it.
-
-**What is left on NB2 is not the frame COST but the frame PACING, and it has a number.** The panel runs at **59 Hz** and `App.run` pads
-with `clock.tick(60)`, a software timer against a display nobody asked. Sixty offered into fifty-nine taken is a beat of one a second:
-about once a second a frame is shown twice and the note holds still and then jumps double. That is judder, not blur, it is independent
-of the scroll speed — which is exactly why the player still sees it at 0.6x, where the smear is only 3.9 px — and it is a different
-fault from everything above.
-
-**So the gap BETWEEN pictures is measured now** (`record_frame_shown`, reported as `frame_interval_median`,
-`frames_per_second_shown` and `frames_uneven_percent`). `record_frame_ms` times the WORK before `clock.tick` pads it, which answers "can
-the machine keep up" and says nothing about when the frames were actually handed over. Unevenness is counted against the run's OWN median
-rather than against 16.7 ms, because a steady 17.4 is a different report from an average 16.7 that is really 16.7 and 33.3 in turns --
-only the second one judders, and an average alone cannot tell them apart. A gap spanning a pause is dropped rather than charged to the
-first frame back as a stutter that never happened.
-
-**What it deliberately cannot see is the point of it.** Without vsync `flip` returns before the panel has shown anything, so a frame the
-DISPLAY held twice never reaches the app. That splits the question in two, and the answer decides what gets built: **ragged** here is the
-app's own timer and is fixable without vsync, while **dead even** says the remaining judder is the beat against a panel running at some
-other rate, and only `vsync=1` answers that -- which needs `SCALED` in pygame 2, is a real change to how the window resizes, and may not
-be honoured by the driver at all. That is why it is not being tried first.
-
-**And the measurement is asserted to be WIRED, not only to be correct.** Six tests drive `record_frame_shown` by hand; a seventh runs the
-real `App.run` loop for five frames and counts four gaps, because a measurement nothing calls is a feature that ships doing nothing --
-which this project has shipped before.
-
-**Measured on NB2, three runs, and they agree to a decimal:**
-
-| | Thunder | Thunder | Bon Jovi |
+| track | pairs closer than a head | worst overlap | numbers part-covered |
 |---|---|---|---|
-| `frame_ms_median` | 8.3 | 9.3 | 9.4 |
-| `frames_over_budget_percent` | 1 | 3 | 1 |
-| `frame_interval_median` | 16.67 | 16.68 | 16.63 |
-| `frame_interval_best_tenth` | 13.75 | 13.59 | 13.68 |
-| `frame_interval_worst_tenth` | 19.48 | 19.90 | 19.59 |
-| `frames_per_second_shown` | **60.0** | **59.9** | **60.1** |
-| `frames_uneven_percent` | **15** | **18** | **15** |
+| **Thunder lead** | 47 of 1813 | **61 % of a head** | **41, 22 of them in five seconds** |
+| Bon Jovi distortion | 3 of 740 | 11 % | **0** |
+| Kid Rock lead -- never complained about | 20 of 484 | 11 % | 5 |
 
-**Nothing is being doubled inside the app.** A frame held twice would put the worst tenth near 33 ms; it is 19.5. What the spread shows is
-JITTER -- give or take 3 ms on a 16.7 ms frame, a sixth of it, on one frame in six. `clock.tick` sleeps for most of its wait and Windows
-cannot sleep to the millisecond, so this is the software timer's own resolution and nothing else's.
+**The COUNT does not discriminate** -- Kid Rock crowds its heads more often than Thunder. The severity and the clustering do. And
+`_spacing_percentile(10.0)` means a tenth of every song is by construction tighter than its head: right for the look-ahead, and
+it puts this fault exactly in the tail the percentile ignores, which is where a solo lives.
 
-**How much that is worth in pixels, honestly: not much.** Because `_playback_ms` advances by REAL elapsed time, a frame computed 3 ms early
-is not WRONG, it is simply early -- the note is drawn where it truly is. At 384 px/s the step wobbles between 5.2 and 7.7 px against a
-nominal 6.5. That is a shimmer, not the hesitate-and-jump the player describes.
+### Five explanations, each measured, each wrong
 
-**The hitch has to come from the other side, and it is the one number the app cannot see: 60.0 handed to a panel Windows calls 59.** The
-app offers sixty pictures a second into a display that shows fifty-nine, so one picture is periodically shown twice however even the app
-is. How often depends on a digit Windows rounds off -- an exact 59 Hz beats once a second, 59.94 once every seventeen -- and neither the
-run log nor `pygame` can tell them apart, because `flip` returns before the panel has done anything.
+The frame cost on the player's two laptops ran 4.2 to 19.9 ms median, and it was attributed in turn to **persistence blur**, the
+**build**, the **laptop**, and the **microphone** (with nothing to judge, `_draw_notes` asks the matcher for nothing). Two of
+those were refuted outright; the microphone was dismissed and then turned out to be the only thing separating the slow runs from
+the fast ones -- and that reading is itself unconfirmed, because `frame_ms` swings by a factor of two between runs on one machine
+in one condition.
 
-**Then NB1 was measured on the same build, and it overturned the machine explanation as well.** Three runs, and NB1 is now the FASTER
-of the two:
+**That is the rule this chapter paid for three times in one session, and it is in the learnings section at the top: nothing
+inside the run-to-run spread is a finding.** It was applied to `frame_ms` and then not applied to `frames_uneven_percent` an hour
+later.
 
-| | NB1 Bon Jovi | NB1 Thunder | NB1 Thunder | (NB2, for comparison) |
-|---|---|---|---|---|
-| `frame_ms_median` | **5.9** | 7.0 | 6.6 | 8.3 – 9.4 |
-| `frames_over_budget_percent` | 0 | 0 | 0 | 1 – 3 |
-| `frames_uneven_percent` | **6** | 10 | 10 | 15 – 18 |
-| `frames_per_second_shown` | 60.0 | 59.9 | 59.8 | 59.9 – 60.1 |
+### What was built, and what it was worth
 
-**So the 19.7 ms is gone on the machine that produced it**, and the second explanation has to go the way of the first. What actually
-separates the two slow runs from the ten fast ones is not the build and not the laptop: it is that **those two are the only runs where the
-guitar was audible.** Focusrite plugged in, `level_under_gate_percent 28`; every run since, on both laptops and four builds, has been a
-dead microphone at 100 %. `_draw_notes` asks the matcher for a verdict and the feedback for a colour on every visible note, every frame,
-and with nothing to judge that work does not happen.
+- **The gap BETWEEN pictures is measured** (`record_frame_shown` -> `frame_interval_median`, `frames_per_second_shown`,
+  `frames_uneven_percent`). Unevenness against the run's OWN median, not against 16.7 ms: a steady 17.4 is a different report
+  from an average 16.7 that is really 16.7 and 33.3 in turns, and only the second judders. A gap spanning a pause is dropped
+  rather than charged to the first frame back. `record_frame_ms` times the WORK before `clock.tick` pads it, which is a different
+  question and both are needed.
+- **`Z` asks for vsync**, down a ladder -- `SCALED|RESIZABLE`, then `SCALED` alone -- because a no to one way of asking is not a
+  no to vsync. **It is refused on this hardware by both ways**, which is established and closes that line of attack. Every mode
+  change goes through one door (`_apply_display_mode`); the resize path used to call `set_mode` itself with the plain flags and
+  assign the result to a local nobody read.
+- **The log names the OUTCOME, not the request** (`on, window resizable` / `on, window fixed size` / `refused` / `off`), filled in
+  by the window that actually opened, and deliberately NOT stored in the settings file: it belongs to this run on this machine.
+  A run that LOOKED as though vsync worked was read that way until the player said the window could still be dragged bigger --
+  which means the fallback ran and vsync was never on.
+- **`Shift+Z` waits in two parts**: asleep until two milliseconds before the frame is due, then spinning. The spin is **a tenth of
+  one core**, not the whole of it -- the first estimate said 60 % and nearly buried the idea, because it assumed the spin covered
+  the entire wait. The due time walks forward by whole FRAMES so a long frame is caught up rather than pushing every later one,
+  and a real stall resets it. The decision is split from the waiting (`_frame_plan`) and only the decision is tested: a busy wait
+  cannot be tested by freezing time, and the first attempt hung the suite by trying.
+- **Changing either setting throws the frame history away.** `_frame_ms` and `_frame_intervals` are rolling windows of a minute,
+  so flipping the pacing inside that minute left the log averaging half of one mode with half of the other -- **the number could
+  not have shown a difference however large it was**, and three runs were spent before the buffers themselves were looked at.
+  `frame_intervals_measured` doubles as how long the mode has been running.
+- **The HUD carries both settings, in the same words the log uses** (`Pace: steady (Shift+Z) | vsync: refused (Z)`), highlighted
+  in the STREAK colour when either is away from default. Three measurements in a row were taken of settings that were not on,
+  because the only places that showed them were a note that expires and a log written afterwards. **A setting under test must be
+  readable AT the moment the measurement is taken.**
 
-**Which is the hypothesis this file already dismissed once, and dismissing it was the mistake.** It is written down twice now because the
-lesson is the method, not the answer: two variables moved together each time, and each reading picked the one that had just changed.
-`frame_ms` also swings by a factor of two between runs on ONE machine in ONE condition (4.2 to 9.4 on NB2), so nothing under about three
-times is a finding at all. **One run settles it and it has not been done: NB1, this build, the interface plugged in, the guitar heard, D.**
+**Measured, both work:** vsync took unevenness from 12-18 % to 4, steady pacing from 4 to 2, and the jitter band from 2.9 ms to
+2.0 -- reproducible, in the right direction, outside the spread.
 
-**And NB1's panel runs at 60 where NB2's runs at 59, which the unevenness follows**: 6-10 % against 15-18 %, on the machine whose panel
-matches what the app offers. That is the beat showing up exactly where the arithmetic says it should, and it is the strongest evidence for
-the pacing story that exists so far.
+**And the player still reported the same thing: *"Es ruckelt leicht und ist immer sehr schlierig. Geholfen hat nichts."*** The
+pacing is within 2 ms of perfect and the complaint has not moved. What is left is `px/s ÷ refresh` -- 7.2 px at Bon Jovi's
+432 px/s -- a property of a sample-and-hold display that no timing touches. **The judder hunt stops, by evidence rather than by
+exhaustion.** The switches stay because they are right and cost nothing.
 
-**Which makes `vsync=1` the only remaining lever, and it answers both at once**: a blocked flip takes the panel's cadence, so the jitter
-goes and the beat cannot exist. It also MEASURES the panel: with vsync on, `frames_per_second_shown` is the display's true rate, 59 or
-59.94, and the question above answers itself. The cost is real and has to be tried rather than argued: `vsync` needs `SCALED` in pygame 2,
-which fixes a logical size and letterboxes on resize instead of relaying out, and a driver may ignore the request entirely.
+### The lever nobody had pulled, and where it was finally pulled
 
-**What vsync will NOT do, and the player should hear it before it is built: the smearing stays.** It is `px/s ÷ refresh` and no pacing
-touches it -- 6.5 px at 1.0x on this panel. Vsync is the fix for the juddering only.
+Head width and scroll speed were locked together (`window = spacing x usable_width / per_head`), so "the notes I have now,
+narrower" could not be asked for. At 1.0x a 32 px head gives 66 % separation -- better than `+` delivers -- at 328 px/s instead of
+492, a third less smear. It costs digit size (`MIN_FRET_DIGIT_PX` is 34 px because that is what a two-digit fret needs).
 
-**Built as a switch on `Z`, not as a decision.** Both halves of the trade are real and neither can be argued from a keyboard: vsync ends
-the beat and the jitter together, and it costs `SCALED`, which fixes the drawing size so the window LETTERBOXES when it is dragged bigger
-instead of laying the lanes out again — and a driver may refuse the request outright, which raises and is caught, because the window still
-has to open. A refusal is said out loud: silence there reads as "it worked", and the next run log would be compared against a mode that
-never happened.
-
-- **The run log names the pacing** (`vsync   asked` / `off`). Two logs that differ in the one thing under test are worth nothing if
-  neither says which was which, and this session has already lost a day to exactly that.
-- **Every mode change goes through one door** (`_apply_display_mode`). The resize path called `set_mode` itself with the plain flags, so a
-  drag would silently have dropped vsync — and it assigned the result to a local nobody read, so the loop went on drawing to the surface
-  it already had. Both were there before this and both are gone with it.
-- **The window is reopened only when the ANSWER changes**, never per frame: `set_mode` tears the surface down and builds it again.
-- **And the driver said no.** On the player's machine `SCALED|RESIZABLE` with `vsync=1` raises, so the first shape of this reported vsync
-  as impossible on a machine that had been asked exactly once. It asks down a ladder now — `SCALED|RESIZABLE`, then `SCALED` alone, which
-  costs a window that cannot be dragged bigger — because a no to one way of asking is not a no to vsync. **A run came back that LOOKED as though it worked, and reading it that way was a mistake.** On NB1, whose panel really is 60:
-
-| | vsync off | vsync on |
-|---|---|---|
-| `frames_uneven_percent` | 15 | **4** |
-| `frame_interval_best_tenth` | 13.83 | **15.26** |
-| `frame_interval_worst_tenth` | 19.48 | **18.13** |
-| `frames_per_second_shown` | 59.9 | 60.1 |
-| `frame_ms_median` | 6.8 | **10.2** |
-| `frames_over_budget_percent` | 0 | **9** |
-
-The jitter band looks halved — 5.7 ms wide against 3.9 — and the frame cost looks like `SCALED` paying for itself. **Then the player
-answered the one question that settles it: the window can still be dragged bigger while the refusal is on screen.** `SCALED` fixes the
-window; a resizable window means the fallback path ran and vsync was never on. So the whole table above is one noisy run against another
-— NB1's unevenness had already been measured at 6, 10 and 10 % before any of this, and 4 % sits inside that spread.
-
-**That is the third over-reading in this session and the first one where the rule to prevent it was already written down, two chapters
-up, by the same hand: nothing inside the run-to-run spread is a finding.** It was applied to `frame_ms` and then not applied to
-`frames_uneven_percent` an hour later. The rule is not "be careful with frame times"; it is that a single run of anything on these
-machines carries a factor of two, and a change has to clear that before it is a change.
-
-**So vsync is refused on this hardware, by both ways of asking, and that line of attack is closed.**
-
-**The log names the OUTCOME anyway** — `on, window resizable`, `on, window fixed size`, `refused`, `off` — filled in by the window that
-actually opened. `vsync_outcome` is deliberately not stored in the settings file: it belongs to this run on this machine, and the reason
-it exists at all is that "asked" and "got" turned out to be different things nobody could tell apart afterwards.
-
-**Which leaves the jitter, and it can be had without the driver.** `clock.tick` asks the system to sleep for most of the wait and Windows
-cannot sleep to the millisecond — that is where the 3 ms comes from. `Shift+Z` waits in two parts instead: asleep until two milliseconds
-before the frame is due, then spinning. **The spin is the whole cost and it is a tenth of one core, not the whole of it** — the first
-estimate here said 60 % and nearly buried the idea, because it assumed the spin covered the entire wait rather than the last stretch of
-it. The run log names the pacing (`steady` / `system timer`) beside the vsync outcome.
-
-- **The due time walks forward by whole FRAMES, not from "now"**, so a frame that runs long is caught up rather than pushing every frame
-  after it. A real stall — a seek, an engraving — resets it instead, because catching up half a second would run the picture flat out
-  until it had.
-- **The decision is split from the waiting** (`_frame_plan`), and only the decision is tested. The first attempt tested the whole thing by
-  replacing `time.perf_counter` for the process, which stopped the spin from ever reaching its due time and hung the suite. A real busy
-  wait cannot be tested by freezing time, and it does not need to be: the loop is two lines and the arithmetic is all of it.
-
-**And then the third run came back measuring nothing again.** `pacing   system timer` — the switch had not been pressed, exactly as the
-run before it said `vsync off` when the player believed it on, and the one before that said `asked` when it had been refused. Three
-measurements of three settings, none of which were on.
-
-**That is not the player forgetting. It is where the state was kept.** The only places a setting showed itself were a status note that
-expires after eight seconds and a log written after the fact — so at the moment of pressing `D`, nothing on screen said what was being
-measured. The HUD carries it now, beside the scroll line, in **the same words the log uses**: `Pace: steady (Shift+Z) | vsync: refused
-(Z)`. Highlighted whenever either is away from its default, because an experiment the player has forgotten is running is worse than no
-experiment — and highlighted in the STREAK colour, not the HUD accent, which is what half that panel is already drawn in: the first
-version made "highlighted" and "normal" the same blue, and the player asked what it was supposed to mean and answered the question in the
-same sentence.
-
-**The rule this session keeps re-learning, now in its general form: a setting under test must be readable at the moment the measurement is
-taken, in the same words the measurement will use.** Everything else — a toast, a keypress, a memory — is a way of finding out afterwards
-that the run was worthless.
-
-**And with the state finally on screen, the player flipped the switch several times, saw no difference, and was right about the number and
-wrong about the world.** `_frame_ms` and `_frame_intervals` are rolling windows of the last `FRAME_SAMPLES` frames — a minute at 60 Hz.
-Flipping the pacing inside that minute leaves the log averaging half of one mode with half of the other, **so the number could not have
-shown a difference however large the difference was**. Three runs were spent on this before the buffers themselves were looked at.
-
-Changing either setting throws the frame history away now, so a log is always about one mode — and `frame_intervals_measured` doubles as
-how long that mode has actually been running, which makes a log taken two seconds after the switch say so itself.
-
-**His screenshot and his log also disagreed outright**: the HUD read `vsync: on, window resizable` while the log said `refused`. They read
-the same field, so the two were true at different moments — the outcome VARIES between attempts on this machine, granted once and refused
-the next time. That is worth knowing on its own and it is another reason the history has to be dropped at the switch: a run that spanned
-both is not a reading of either.
-
-## The Pacing Is As Good As It Gets And It Was Never The Answer
-
-Three runs on one machine in three minutes, same song, the only difference the switch:
-
-| | vsync | pacing | `frames_uneven_percent` | interval band | `frame_ms_median` |
-|---|---|---|---|---|---|
-| 16:11 | on, window resizable | system timer | 4 | 15.29–18.17 | 10.3 |
-| **16:12** | on, window resizable | **steady** | **2** | **15.67–17.71** | 13.2 |
-| 16:14 | on, window resizable | system timer | 4 | 15.40–18.03 | 13.1 |
-
-**Both things work, and both are now measured rather than argued.** vsync — granted this time, refused the last — took the unevenness from
-the 12 to 18 % this machine used to show down to 4. Steady pacing halves that again to 2, and narrows the jitter band to 2.0 ms against
-2.9. Reproducible, in the right direction, outside the run-to-run spread: this is a finding by the rule two chapters up.
-
-**And the player still reports the same thing he reported on the first day: "Es ruckelt leicht und ist immer sehr schlierig. Geholfen hat
-nichts."**
-
-That is the result, and it is worth more than the improvement. The frame pacing is now within 2 ms of perfect and the complaint has not
-moved, **so the complaint was never the frame pacing.** What is left is `px/s ÷ refresh` — 7.2 px at Bon Jovi's 432 px/s — which is a
-property of a sample-and-hold display and which no amount of timing touches. The two days of vsync, jitter, spin-waiting and log fields
-bought a real 8-fold improvement in a number that was not the one the player was looking at.
-
-**So this line of work is finished, and it is finished by evidence rather than by exhaustion.** The switches stay, measured and documented,
-because they are right and cost nothing. The judder hunt stops. What is left for a fast passage is the thing the player confirmed on day
-one and that this file has now recommended three times: `Shift+T`, a page that does not move.
-
-
-
-**Which leaves the jitter, and it is bigger than this chapter first allowed.** The reasoning that dismissed it was that `_playback_ms`
-advances by real elapsed time, so a frame computed 3 ms early is early rather than wrong. True, and beside the point: the frame is SHOWN
-on the panel's fixed grid, and one that is ready 3 ms late misses its refresh and is held for two. At 15 to 18 % of frames outside a fifth
-of the median that is several hitches a second — where the 60-into-59 beat is one a second at worst. **The jitter is the larger effect and
-the only one that does not need the driver's permission**, and its cause is named: `clock.tick` sleeps for most of its wait on a system
-that cannot sleep to the millisecond.
-
-
-**Measured in the two passages the player actually named, and they are two different faults after all** — at his window, over the solo of
-each song, counting only pairs on ONE string, where two heads can really collide:
-
-| | look-ahead | head | px/s | smear at 60 Hz | pairs closer than a head | median gap |
-|---|---|---|---|---|---|---|
-| **Bon Jovi solo, 1.0x** | 2.3 s | 42 px | **432** | **7.2 px** | **0 of 57** | 98 px |
-| Bon Jovi solo, 0.6x | 3.7 s | 26 px | 270 | 4.5 px | 0 of 57 | 61 px |
-| **Thunder solo, 1.0x** | 4.0 s | 42 px | 255 | 4.2 px | **30 of 55 (55 %)** | **33 px** |
-| **Thunder solo, 0.6x** | 6.3 s | 26 px | 160 | 2.7 px | **30 of 55 (55 %)** | **20 px** |
-| Thunder solo, 1.5x | 2.6 s | 42 px | 382 | 6.4 px | 18 of 55 (33 %) | 49 px |
-
-**Bon Jovi's solo never overlaps at any speed** — nought of fifty-seven — and is the fastest thing measured in this collection. It is
-smear and nothing else. **Thunder's solo overlaps at the MEDIAN**, not in the tail: half its notes sit closer together than a head is wide,
-20 px against a 26 px head at 0.6x, and 26 px is `MIN_HEAD_PX` — **the floor**. There is no smaller head to spend, so at 0.6x the display
-has already lost. Only 1.5x parts them, at 6.4 px of smear against 2.7.
-
-**That is the trade at the top of this chapter with no room left in it.** For a passage of this density the scrolling view cannot be made
-to work on a 60 Hz panel by any setting it has, and `Shift+T` -- which the player has already confirmed is fine there -- is not a
-workaround but the answer.
-
-
-**And the speed knob cannot separate the notes, which is the question the player asked.** Measured on Thunder's lead at his window:
-
-| | look-ahead | head | px/s | smear at 60 Hz | pairs on one string closer than a head | tightest | tightest / head |
-|---|---|---|---|---|---|---|---|
-| `-` 0.6x | 7.7 s | 32 px | 197 | 3.3 px | **47** | 12.6 px | **39 %** |
-| 1.0x | 4.6 s | 53 px | 328 | 5.5 px | **47** | 21.0 px | **40 %** |
-| `+` 1.5x | 3.1 s | 53 px | 492 | 8.2 px | 32 | 31.5 px | 59 % |
-
-**`-` does not reduce the crowding at all** — 47 pairs at 0.6x and 47 at 1.0x — because the head is sized WITH the speed: slower notes
-are smaller notes, and the ratio that decides whether two heads touch barely moves. `+` does separate them, at 59 % against 40 %, and
-pays for it in smear: 8.2 px against 5.5. **Separation and smear are the same number in pixels**, which is why the player reports
-1.5x as readable and worse at the same time, and it is the top of this chapter restated in measurements.
-
-**So the one lever nobody has pulled is the head width at a FIXED speed.** They are locked together today
-(`window = spacing x usable_width / per_head`), so there is no way to ask for "the notes I have now, narrower". At 1.0x a 32 px head
-would give 21.0 / 32 = 66 % separation — better than `+` delivers — at 328 px/s instead of 492, which is a third less smear. It is not
-free: `MIN_FRET_DIGIT_PX` is 34 px because that is what a two-digit fret needs, so this buys reading room by spending digit size, and
-the player has to say which he would rather have.
-
-**The player confirmed `Shift+T` on the fast passage: no problem at all, because the page does not move.** Its playhead was borrowing
-the board's white hit-zone colour onto a paper ground and could not be found; it has its own colour now, asserted as contrast against
-`PAPER` rather than as a named blue.
-
-**And the direction that costs nothing has now been tried, and it works:** `Shift+T` HOLDS the page and moves only at a line break, so a
-page view has no persistence blur by construction and no crowding either. On the passage the player could not read while it scrolled,
-the page view was fine. That is the answer for a fast song until the frame question above is settled.
+**It was never pulled on the scrolling board and it is what the sheet does**: there x owes nothing to the clock, so
+`head_width_for` asks the MUSIC how wide a head may be and the ROOM how tall, and the two questions are answered separately. The
+player confirmed `Shift+T` on the passage he could not read while it scrolled: no problem at all, because the page does not move.
 
 ## A Sheet Has No Hit Line
 
@@ -3306,7 +3094,7 @@ Measured on the player's own three files, every part that could have been at fau
 | the follow loop, simulated at 60 fps over the real map | worst error **17 ms**, **zero** snaps |
 
 The song is a real find in one respect — the recording runs about **1.2 % slower than the tab throughout**, so the offset walks from −0.2 s to
-**+2.6 s** over four and a half minutes, the largest warp this project has met. `SYNC_PULL_FRACTION` gives 50 ms/s of authority against the 12 ms/s
+**+2.6 s** over four and a half minutes, the largest warp this project has met. `SYNC_PULL_FRACTION` gives 150 ms/s of authority against the 12 ms/s
 that needs, so the picture tracks it without a visible correction. That part works.
 
 **The failure was one step before all of it, and it was a regression from three days earlier.** He carried the tab and its `.songsterr.json` across
@@ -4913,7 +4701,7 @@ the strike arrives to find its note marked MISS 45 ms ago. Same riff, same pitch
 
 **The offset was stable to ±10 ms WITHIN each block** — that is `_follow_recording`'s pull, which carries the anchor correctly and is innocent.
 What jumped was the value each re-anchor SET: 29742 at 1:12, 46029 at 2:14, 62861 at 3:46, giving staleness of 280, 455 and **16** ms. Sixteen
-is impossible — `OnsetPitchCollector` waits `COLLECT_FRAMES` (139 ms) before it emits anything at all. **So the anchor was not measuring the
+is impossible — `OnsetPitchCollector` waited `COLLECT_FRAMES` (139 ms at the time at 48 kHz, 107 ms since) before it emits anything at all. **So the anchor was not measuring the
 pipeline. It was measuring whatever the machine had just been busy with.**
 
 - **`elapsed_ms()` is the ring's sample counter**, running in the capture thread in real time. **`_playback_ms` only moves when a frame advances
@@ -4948,15 +4736,18 @@ number**, so whether it did was not a question the app could answer.
 It is not a constant. It is three things that are all known:
 
 ```
-(COLLECT_FRAMES + 1) x hop / rate   the collector waits 12 hops before it emits
+(COLLECT_FRAMES + 1) x hop / rate   the collector's wait before it emits
                                     anything at all, plus the callback block
 + one frame                         queued by the capture thread, drained by update()
-= 168 ms   at 44.1 kHz and a 512 hop, against an assumed 150
+= 168 ms   at COLLECT_FRAMES 12, 44.1 kHz and a 512 hop, against an assumed 150
+= 133 ms   at COLLECT_FRAMES 9, which is what ships
 ```
 
-**Eighteen milliseconds under, at the commonest configuration this app meets** — and close by luck rather than by arithmetic: at a 48 kHz
-device (which is what a USB interface gives in Windows shared mode) the same constants say 155, and at a different `COLLECT_FRAMES` they say
-something else again, from a file nobody would think to open from here.
+**It was eighteen milliseconds under at the commonest configuration, and close by luck rather than by arithmetic** — at a 48 kHz device
+(which is what a USB interface gives in Windows shared mode) the same constants said 155, and `COLLECT_FRAMES` then moved to 9 and took it
+to 133, from a file nobody would think to open from here. **That is the point of deriving it**: the constant moved and nothing had to be
+re-fitted. Below the 150 ms floor the floor governs, so the late window is 150 either way and this number now only decides how much headroom
+a strike has before its note is swept.
 
 - **One frame at the DISPLAY's budget, not the measured interval.** A grace period that moved with the frame rate would make two runs of the
   same song incomparable, which is the one thing a diagnostic must not do.
@@ -5411,8 +5202,9 @@ before it shipped rather than in a screenshot.
 | **Californication, the listening** | 20 | **0 ms** | 0 |
 
 **The same loop, the same song, the same recording: 0 ms on one map and 206 on the other.** So the picture follows perfectly what it is given,
-and what it is given wobbles. `SYNC_PULL_FRACTION` is 50 ms/s; a bar map that steps 200 ms between two bar lines 3 s apart demands 66 ms/s and
-the picture never catches up -- which is *"haengt hinterher"*, and it is over `AUDIBLE_MS`.
+and what it is given wobbles. At the time `SYNC_PULL_FRACTION` was 50 ms/s; a bar map that steps 200 ms between two bar lines 3 s apart demands
+66 ms/s, so the picture never caught up -- which is *"haengt hinterher"*, and it is over `AUDIBLE_MS`. **That half is fixed: the pull is 15 %,
+so 150 ms/s, and a demand of 66 is inside it** (see "The Map Was Right And The Picture Could Not Follow It"). The wobble itself is not.
 
 **The wobble is Songsterr's own reading and cannot be filtered away**, which is the honest half. Compared against the listening on the same
 song, their bar times are up to **345 ms** out around 2:10 -- systematic over several bars, not a spike, so no rule that refuses outliers can
@@ -5530,8 +5322,12 @@ OUTPUT device and `perf_counter` agree over the whole run -- so it is the input 
 - **`_apply_audio_anchor` stays what it is: the answer for an EVENT**, where the clocks really jumped and the strikes in
   hand belong to a moment the song has left. This is for the slow walk in between, which no event explains.
 - **It creeps and never jumps.** A step is capped at `AUDIO_CLOCK_PULL_FRACTION` (10 %) of the time that really passed,
-  so a queued strike cannot be displaced wholesale. It is deliberately more generous than `SYNC_PULL_FRACTION` (5 %):
-  that pull moves the PICTURE and must stay invisible, this one moves only the arithmetic that places a strike.
+  so a queued strike cannot be displaced wholesale. 10 % is sixteen times the 0.61 % being chased, so an error that has
+  accumulated is gone in a few seconds, and at 60 fps it is 1.7 ms a frame -- under the one callback block the measurement
+  is quantised to. **It was argued for as "more generous than `SYNC_PULL_FRACTION`", and that comparison is dead**: the
+  picture pull was later raised to 15 % and nobody came back here. The two are fitted against their own measurements and
+  neither bounds the other -- which is why the stale sentence cost nothing, and why it is the comparison that goes rather
+  than one of the numbers.
 - **Slack first**, `AUDIO_CLOCK_SLACK_MS` (25 ms). `elapsed_ms()` advances one callback block at a time (512 samples,
   11.6 ms) while the song clock moves smoothly, so the error carries a sawtooth of about one block; chasing it would
   hand the quantisation back as jitter. Twice a block, and the real drift crosses it in four seconds.
@@ -7214,7 +7010,8 @@ asked **`self._playing`**, and `self._playing` is True right through a breath: t
 suspended the recording and the very next frame lifted it, and it played the whole second out against a picture that was not moving.
 
 Then the pull put it back the slow way. One second is UNDER `SYNC_SNAP_MS` (1.5 s), so nothing snaps: `_follow_recording` creeps at
-`SYNC_PULL_FRACTION` (5 % of real time), which is **twenty seconds of visible desync** for one press of the space bar.
+`SYNC_PULL_FRACTION` (then 5 % of real time, now 15 %), which is **twenty seconds of visible desync** for one press of the space bar -- seven
+at today's value.
 
 - **`_song_still()` is the one predicate**: paused, or holding its breath. Both are the picture standing still, and the recording cannot tell
   them apart and must not -- which `_mp3_plays`'s own docstring had already said in as many words (*"Pausing has to mean silence for both
@@ -8742,31 +8539,20 @@ synth rather than whether one exists, so the check says which -- and still warns
 really is silence. **The advice it used to print named a placeholder in brackets** (`<soundfont>.sf2`), which the player ran
 verbatim, as anybody would; a test asserts that no bracket appears in it.
 
-## Windows Ships A Synth And macOS Does Not
+### Why There Was No Port To Begin With
 
-**Superseded in its remedy by the chapter above, which should be read first.** The diagnosis here is right and the
-answer it gives -- install fluidsynth, or use `U` -- was the wrong one: it asked a player whose `brew` is not installed
-for three installs and a background process per sitting, for the keys he uses at the speed where `U` is useless. The
-app carries its own synth now. What survives is why the port is missing at all, and the doctor check.
+*"Midi output B und Sh+B gehen nicht."* Not a bug: **a clean Mac has no MIDI output port at all.** "Microsoft GS Wavetable
+Synth" is a CoreMIDI-equivalent destination on every Windows box, which is why `B` has made a sound there since the first day;
+on macOS one exists only where hardware or an app provides it, and Audio MIDI Setup's IAC bus is off by default and is a WIRE
+rather than a synth, so enabling it would list a port that makes no sound. That is why the app carries its own synth.
 
-*"Midi output B und Sh+B gehen nicht."* Not a bug: **a clean Mac has no MIDI output port at all.** "Microsoft GS
-Wavetable Synth" is a CoreMIDI-equivalent destination on every Windows box, which is why `B` has made a sound there
-since the first day; on macOS a destination exists only where hardware or an app provides one, and Audio MIDI Setup's
-IAC bus is off by default -- and is a wire rather than a synth, so enabling it would list a port that makes no sound.
-
-`_open_shared_output` already says `No MIDI output device found - backing track will be silent`, **to stdout**, and the
-HUD already shows a dash. Neither is where a player looks, and a dash reads as a key that does nothing.
-
-- **The doctor had twelve checks and none of them was MIDI** -- the one output this app has that can be entirely absent
-  on a platform. `check_midi` names the ports, names the one the app WOULD pick, and on darwin names the install
-  (`brew install fluid-synth` plus a soundfont, left running). A warning rather than a failure: the band is a feature
-  and the app plays perfectly well without it.
-- **It lists and never opens.** Opening takes the device and prints; that is `_open_shared_output`'s job, once, when
-  the player presses the key. Asserted rather than intended.
-- **The recorded backing (`U`) is untouched** and it goes through the mixer, which the doctor has reported healthy
-  there from the first run. Naming it as *the answer* was the mistake: he practises with `B`/`Shift+B` precisely where
-  the stretched recording is unusable, so `U` is not a substitute for them at the speed they are used at.
-
+- **The doctor had twelve checks and none was MIDI** -- the one output this app has that can be entirely absent on a platform.
+  `check_midi` names the ports and the one the app WOULD pick; it lists and never opens, because opening takes the device and
+  that is `_open_shared_output`'s job. A warning rather than a failure.
+- **The first remedy written here was wrong and is kept as a warning**: it told a player whose `brew` is not installed to
+  install fluidsynth and a soundfont and leave a process running, and offered `U` as the alternative -- for keys he uses at
+  slow speeds, which is exactly where the stretched recording is unusable. A remedy has to fit the machine and the moment it
+  is read on.
 ## Four Problems, One Sentence, And A Query To Retype
 
 *"Die Songsterr Suche bringt auf Mac keine Ergebnisse."* The search answered **"No results found"**, which is also what it answers
@@ -9519,10 +9305,25 @@ median inside its own noise.
   by the report's own rule, and I read the refusal as a fault before reading the threshold. The case is kept as its own test,
   because a backing offset taking the total under the floor is a thing a player will meet.
 
-**And the number he dialled in by hand is mostly neither him nor his interface.** Of his 200 ms, **168 ms is the app**: aubio
-waits `COLLECT_FRAMES` (12) hops before it emits a pitch at all -- 151 ms at 44.1 kHz -- plus one frame. **32 ms** is left for
-the Focusrite, the driver and everything else. His reaction time is not in there either, and must not be: playing along with a
-pulse is anticipatory rather than reactive, which is the whole reason the wizard clicks instead of showing a note.
+**Where his 200 ms come from, measured -- and the first answer written here was wrong.** It said 168 of them were the app,
+on the grounds that the collector waits `COLLECT_FRAMES` hops before it emits a pitch. **A strike is stamped at its ONSET frame,
+so that wait does not move it by a microsecond**: 68 of 68 timestamps are identical at 12, 9, 7 and 5 collected frames. The
+collector's wait is `_strike_delay_ms`, which is PATIENCE -- how long a note is kept alive waiting for evidence -- and its own
+docstring says so.
+
+Measured instead by feeding plucks at known sample positions through the real path: **the app stamps 26-32 ms late**, and that is
+all it contributes. The other ~170 ms is the sound card in, the sound card out -- he calibrates against a click he HEARS, so the
+output path is in there too -- and the driver. **So nothing in this app can shorten that number**, and this is the one place
+where macOS could genuinely beat Windows shared-mode MME/DirectSound. Running the wizard on both laptops would say by how much;
+nobody has.
+
+His reaction time is not in there and must not be: playing along with a pulse is anticipatory rather than reactive, which is the
+whole reason the wizard clicks instead of showing a note.
+
+**The lesson is the method, not the number.** The wrong answer came from reading two things that sound alike as the same thing --
+the delay before the pitch is EMITTED and the delay in the timestamp it carries -- and it stood here for weeks because nothing
+had measured the stamping on its own. The same conflation has now been found three times in this file (the sync offset against
+the playing offset twice, and this).
 
 ### Two Reasons To Store Nothing, And They Mean Opposite Things
 
@@ -9962,53 +9763,28 @@ earlier nine were tools measuring themselves; this is the same fault with a seam
 
 ## The Warp Read More Windows And Drew A Worse Map
 
-The bar-map path is 15 to 25 times more accurate than its own raw constant, and the reason is structural: `align_to_bar_times` moves every note onto
-the map and reads the RESIDUAL, so no window is internally distorted — an unwarped tab's own bars run 7.6 % fast against the recording on Carol Of The
-Bells, which is 1.5 s of smear inside a 20 s window. **DTW supplies exactly that straightening with no bar map, no network and no account, from the
-chroma already in hand, in 0.5 s.** So the obvious move was to pre-warp the tab with the DTW path and let the listening read what was left, proposed
-here as *"exactly the structure the bar-map path already has — only with DTW instead of Songsterr"*.
+The bar-map path is 15 to 25 times more accurate than its own raw constant because `align_to_bar_times` moves every note onto the map and reads the
+RESIDUAL, so no window is internally distorted. DTW supplies exactly that straightening with no bar map and no network, in 0.5 s. So the obvious move
+was to pre-warp the tab with DTW and let the listening read what was left.
 
-**It works, on the figure of merit I chose, and that figure was the wrong one.** Usable windows, five songs:
+**It reads MORE windows and draws a WORSE map.** Usable windows went up on three songs of five and a song that stored nothing stored a map -- and
+scored against two referees from OUTSIDE this app's chroma machinery it loses on every single one:
 
-| | raw | DTW-warped |
+| | listening | the warp |
 |---|---|---|
-| **What's Up** (the OLD pair, since replaced — see below) | **13/41 — nothing stored** | **21/39 — readable** |
-| Born To Be My Baby | 40/43 | 43/43 |
-| I'd Die For You | 32/42 | 39/41 |
-| Kid Rock | 42/50 | 42/50 |
-| Godsmack | 29/47 | 27/44 |
+| vs Songsterr's own 149-bar map (Born To Be My Baby) | **41.9 ms** median | 52.5 (per bar) / 67.0 (per window) |
+| vs the tracked downbeats, six songs, median distance | **26-118 ms** | 55-187 ms, worse by 1.1x to 5.7x |
 
-More windows on three, equal on one, and a song that stored nothing now storing a map. **Then it was scored against something with a truth, and it
-loses on every single song.**
-
-- **Songsterr's own 149-bar map for Born To Be My Baby**, the one referee here from outside this app's chroma machinery, with the constant and the
-  rate fitted out: the listening reads **41.9 ms** median / 101 p90, the warp **52.5 / 159** taking its points per bar and **67.0 / 289** per window.
-- **The tracked downbeats, a second independent referee** — and one that needs no labelling, since the question is only whether each bar line lands on
-  SOME tracked downbeat. Six songs, median distance:
-
-| song | listening | warp (bars) | warp (windows) | chance level |
-|---|---|---|---|---|
-| Kid Rock | **26.0 ms** | 147.4 | 164.4 | 405 ms |
-| Born To Be My Baby | **31.8** | 55.6 | 68.6 | 458 |
-| I'd Die For You | **36.1** | 67.3 | 72.5 | 452 |
-| Thunder | **37.2** | 101.4 | 99.7 | 768 |
-| Godsmack | **68.7** | 177.3 | 187.1 | 545 |
-| What's Up (old pair) | **118.4** | 134.3 | 156.6 | 892 |
-
-The two referees agree with each other and with each other's ordering, and the warp is worse by a factor of 1.1 to 5.7 everywhere. **The extra eight
-windows on What's Up did not make its map better** — 118 → 134 ms, with a p90 of 5.7 to 8.0 SECONDS either way, which is both maps putting some
-windows on the wrong repeat.
-
-**Why: the points inherit DTW's own wobble.** DTW aligns row against row at 46 ms where `drift_curve` correlates 430 rows, so its per-bar noise is
-±100-300 ms — `without_spikes` threw away **24 of 149** bar points on Born To Be My Baby, a sixth of them. The bar-map path can take a map's shape
-because Songsterr's shape is written down; a searched shape has nothing to lend.
-
-- **The window count was a self-consistency measure and I presented it as an improvement.** After warping, every window shares one constant, so the
-  robust line and the spike filter keep readings they previously dropped — which says the readings AGREE, not that they are right. *"Ich weiss nicht,
-  wie du misst, ob Listening funktioniert... wenn es das gleiche Werkzeug ist, dann kann keine neue Erkenntnis herauskommen"*: the player had already
-  named this failure mode, and the first thing measured after it was another instrument made of the same material.
-- **So nothing was built**, which is the same answer `onset_min_interval_ms`, the 80 ms hit window and the DTW map itself got. A thing that reads more
-  and says less is not an improvement.
+- **The window count was a self-consistency measure and it was presented as an improvement.** After warping, every window shares one constant, so the
+  robust line and the spike filter keep readings they previously dropped -- which says the readings AGREE, not that they are right. The player had
+  already named this failure mode in as many words (*"wenn es das gleiche Werkzeug ist, dann kann keine neue Erkenntnis herauskommen"*), and the first
+  thing measured after it was another instrument made of the same material.
+- **The extra windows did not make the map better**: on the one song that gained eight, the error went 118 -> 134 ms, with a p90 of 5.7 to 8.0 SECONDS
+  either way -- both maps putting windows on the wrong repeat.
+- **Why: the points inherit DTW's own wobble.** DTW aligns row against row at 46 ms where `drift_curve` correlates 430 rows, so its per-bar noise is
+  +/-100-300 ms, and `without_spikes` threw away 24 of 149 bar points. **A map can lend its SHAPE only when the shape is written down**, as Songsterr's
+  is; a searched shape has nothing to lend.
+- **So nothing was built** -- the same answer `onset_min_interval_ms`, the 80 ms hit window and the DTW map itself got.
 
 ## A Pure Loop Carries No Information, And This Song Was Never One
 
@@ -10565,90 +10341,59 @@ belong to.
 
 ## DTW Is Not The Better Map, And It Is The Only Second Opinion There Is
 
-*"Ich glaube, dass wir mit DTW bessere Ergebnisse erzielen. Wenn du das auch so siehst, dann bau es mit ein."* **I do not, and the
-measurement is what says so** -- but it gets built anyway, for a narrower reason than the one he gave, which is the reason this chapter is
-worth having.
+*"Ich glaube, dass wir mit DTW bessere Ergebnisse erzielen."* **Measured, no** -- and it gets built anyway, for a narrower reason.
 
-**What DTW is.** The listening cuts the song into 20-second windows and asks each one independently *"where in the recording does this
-window fit"*. Each answers alone and knows nothing of its neighbours, which is why window 12 can say 3:00 and window 13 say 2:45 --
-backwards, which real music cannot be, and which is Godsmack's staircase and What's Up's ±34 s. DTW finds **one** path through the whole
-song under the constraint that both sides only ever move forward, so bar 50 can never land before bar 49. **The listening makes N
-independent guesses; DTW makes one decision about the whole song** -- the same structural advantage Songsterr's per-bar map has, computed
-locally.
+**What DTW is.** The listening cuts the song into 20-second windows and asks each one independently *"where in the recording does this window fit"*.
+Each answers alone and knows nothing of its neighbours, which is why window 12 can say 3:00 and window 13 say 2:45 -- backwards, which real music
+cannot be, and which is Godsmack's staircase and What's Up's +/-34 s. DTW finds ONE path under the constraint that both sides only ever move forward,
+so bar 50 can never land before bar 49: the same structural advantage Songsterr's per-bar map has, computed locally.
 
-**Measured on all six songs here that have a tab and a recording**, both maps evaluated through the app's own `SyncMap` and scored held out
-(points fitted on half the windows, read on the other half):
+**Scored held out (points fitted on half the windows, read on the other half), through the app's own `SyncMap`:**
 
-| song | listening, med / p90 / worst | DTW |
+| | listening, median / p90 | DTW |
 |---|---|---|
-| Thunder | **0 / 12 / 23 ms** | 170 / 441 / 513 |
-| Born To Be My Baby | **10 / 30 / 200** | 154 / 260 / 485 |
-| I'd Die For You | **13 / 34 / 91** | 99 / 225 / 355 |
-| Kid Rock | **12 / 33** / 19461 | 264 / 676 / 19163 |
-| What's Up | **30 / 60 / 60** | 252 / 321 / 334 |
-| **Godsmack** | **37** / 5753 / 8074 | 321 / **2098 / 2628** |
+| Thunder | **0 / 12 ms** | 170 / 441 |
+| Born To Be My Baby | **10 / 30** | 154 / 260 |
+| I'd Die For You | **13 / 34** | 99 / 225 |
+| Kid Rock | **12 / 33** | 264 / 676 |
+| What's Up | **30 / 60** | 252 / 321 |
+| Godsmack | **37** / 5753 | 321 / **2098** |
 
-And against the one referee from OUTSIDE the chroma machinery -- Songsterr's own 149-bar map for Born To Be My Baby, another party,
-another method: **listening 42 ms, DTW 91 ms.**
+And against the one referee from outside this app's chroma machinery -- Songsterr's own 149-bar map -- **listening 42 ms, DTW 91**.
 
-**The listening wins the median on every single song by a factor of five to twenty, and wins the outside referee too.** The reason is the
-evidence per reading: `drift_curve` correlates a twenty-second window, which is **430 chroma rows**, while DTW aligns row against row at
-46 ms resolution where one frame's chroma is noisy. So DTW's advantage is purely structural, and structure pays only where the listening
-is **wrong**, never where it is merely imprecise -- which is exactly what the table shows: DTW wins the tail on Godsmack alone, the one
-song whose listening is on record as a line fitted through wrong-chorus matches.
-
-- **It is not a calibratable offset either.** The systematic error is **per song** (-66 to -321 ms), and with each song's own bias removed
-  AND the path smoothed over three seconds it still reads 30-232 ms. Smoothing helps two songs and hurts one, so it is not built: a knob
-  that changes nothing measurable in the role this has is the reason `onset_min_interval_ms` lasted an hour.
-- **synctoolbox is refused**, and not on taste: it pulls librosa, numba, pandas and matplotlib onto a Mac where aubio already needed a
-  compiler, and its own `win_len_smooth` is in FRAMES against an assumed 50 fps where this project's chroma runs at 21.53 -- a parameter
-  trap that has already cost one wrong rejection here. The whole thing is 120 lines of numpy on the chroma `autosync` already computes,
-  **0.5 s a song**, and the earlier measurement said the *finest level alone* was the best configuration, so the multi-scale part was
-  never what helped.
+**The listening wins the median on every song by 5x to 20x**, because of the evidence per reading: `drift_curve` correlates a 20-second window, which
+is 430 chroma rows, where DTW aligns row against row at 46 ms. So DTW's advantage is purely STRUCTURAL, and structure pays only where the listening is
+**wrong**, never where it is merely imprecise -- which is what the table shows: DTW wins the tail on Godsmack alone, the one song on record as a line
+fitted through wrong-chorus matches. The systematic error is per song (-66 to -321 ms), so it is not a calibratable offset either, and smoothing the
+path helps two songs and hurts one.
 
 ### What it is for, which is a labelling and not a map
 
-The downbeat tracker reports precise bar TIMES and says nothing about which tracked downbeat is the tab's first bar -- a whole-bar shift
-is absorbed by the fitted constant, so no line fit can recover it. Option A takes the labelling where two independent coarse maps agree
-and asks for one `Shift+S` where they do not, and **until now there was one coarse map.** That needs half a bar of accuracy, not
-milliseconds:
+The downbeat tracker reports precise bar TIMES and cannot say which tracked downbeat is the tab's first bar: a whole-bar shift is absorbed by the
+fitted constant, so swept over k = -6..+6 the best fit lands on the search edge on all six songs. **The labelling needs one anchor and half a bar of
+accuracy, not milliseconds** -- and taking it where two INDEPENDENT coarse maps agree needs a second coarse map, which is the whole reason this is in
+the tree. Agreement within half a bar: Thunder 100 %, Born To Be My Baby 99 %, I'd Die For You 98 %, What's Up 88 %, Kid Rock 87 %, Godsmack 68 %.
 
-| | bars | half a bar | agree | first disagreement | median gap |
-|---|---|---|---|---|---|
-| Thunder | 91 | 1538 ms | **100 %** | -- | 143 ms |
-| Born To Be My Baby | 149 | 923 | **99 %** | bar 106 | 139 |
-| I'd Die For You | 147 | 909 | **98 %** | bar 111 | 138 |
-| What's Up | 80 | 1846 | 88 % | **bar 1** | 224 |
-| Kid Rock | 194 | 804 | 87 % | **bar 3** | 238 |
-| Godsmack | 138 | 1071 | **67 %** | bar 26 | 246 |
+**The disagreement is a signal and not noise**: the three that part company are the three songs every earlier measurement names as hard. WHERE they
+disagree matters more than how often, so `head_agree` over the first `HEAD_BARS` (8) decides whether an anchor is safe -- Godsmack's opening agrees
+perfectly and only its later bars differ, which "68 %" alone cannot say.
 
-**The disagreement is a signal and not noise:** Godsmack is the one song every earlier measurement names as unreadable by the listening,
-and What's Up is the four-chord loop whose windows read +9.9, −34.4, −6.2 and +21.1 s.
-
-- **WHERE they disagree is reported, not only how often.** The snap is per bar, so a disagreement in the outro costs the outro's
-  labelling and nothing else, while one in the opening costs the whole song -- and "88 % with a 13.7 s worst" and "87 % with a 1.3 s
-  worst" read identically as a share and are not the same situation. `head_agree` over the first `HEAD_BARS` (8, two four-bar phrases) is
-  what decides whether an anchor is safe; Godsmack's opening agrees perfectly and only its later bars part company.
-- **`tools/check_dtw.py --all` is the reader**, so the module is used from the day it lands rather than sitting tested and unused -- the
-  fault this file has written up for `system_pitch`, `PAPER` and `_mp3_plan`. Nothing in the app reaches it yet; it is wired when the
-  labelling is.
+- **synctoolbox is refused**, and not on taste: it pulls librosa, numba, pandas and matplotlib onto a Mac where aubio already needed a compiler, and
+  its own `win_len_smooth` is in FRAMES against an assumed 50 fps where this project's chroma runs at 21.53 -- a parameter trap that has already cost
+  one wrong rejection here. The whole thing is 120 lines of numpy on the chroma `autosync` already computes, 0.5 s a song.
 
 ### Three measurement faults, all mine, and the first would have reversed the answer
 
-- **The scorer read both maps with `np.interp`, which CLAMPS at the ends where `SyncMap` extrapolates its last slope.** That charged the
-  listening for my scorer's edges: against Songsterr it read **758 ms**, and through the real `SyncMap` it reads **42**. DTW went 83 to
-  91. **I had the opposite verdict written out.** Ninth instance in this project of the instrument needing measuring first, and the tell
-  was an asymmetry rather than a control: a referee that disagreed violently with every other reading of the same song.
-- **The step weights were credited with a fault they did not cause.** The first run produced a fitted rate of **0.41** on songs whose
-  length ratio is 1.00; the weighting and the band-offset SIGN were both wrong at once, and the weight change alone moved nothing. It was
-  the sign. The weighting is still worth having -- measured on real chroma it is 1.5 to 15 points of rate (Born To Be My Baby 0.9897
-  against 0.8439, Thunder 0.9977 against 0.9420) -- but **crediting whichever variable had just moved** is the fault this file names four
-  times over, and it was committed in the comment explaining the fix.
-- **And the synthetic fixture cannot contain the weighting fault at all.** There the matching cell costs 0 and every other costs 1, so
-  nothing can bias the path: the rate tests pass on equal weights. Noise was added to close it and measured away -- even with
-  INDEPENDENT noise on each side, at every level from 0.3 to 1.5, the rate came back 1.050 either way. So the weights are asserted as a
-  PROPERTY (`weight == di`) with the real-song numbers beside them in the module, and the test file says in as many words that a fixture
-  cannot cover this one. Ten of the tests do fail on the sign, which is the fault a fixture CAN hold.
+- **The scorer read both maps with `np.interp`, which CLAMPS at the ends where `SyncMap` EXTRAPOLATES its last slope.** That charged the listening for
+  my scorer's edges: against Songsterr it read 758 ms, and through the real `SyncMap` it reads 42. **I had the opposite verdict written out.** The tell
+  was an asymmetry rather than a control: a referee disagreeing violently with every other reading of the same song.
+- **The step weights were credited with a fault they did not cause.** The first run produced a fitted rate of 0.41 on songs whose length ratio is 1.00;
+  the weighting and the band-offset SIGN were both wrong at once, and the weight change alone moved nothing. It was the sign. The weighting is still
+  worth having (1.5 to 15 points of rate on real chroma) -- but crediting whichever variable had just moved is the fault this file names five times,
+  and it was committed in the comment explaining the fix.
+- **And the synthetic fixture cannot contain the weighting fault at all**: there the matching cell costs 0 and every other costs 1, so nothing can bias
+  the path, and the rate tests pass on equal weights. Noise was added and measured away. So the weights are asserted as a PROPERTY (`weight == di`)
+  with the real-song numbers beside them, and the test file says in as many words that a fixture cannot cover this one.
 
 ## The Bar Lines Are Right And The Labelling Is Not
 
@@ -10812,3 +10557,48 @@ exactly *"ab und zu springt es weiter zurück"*.
 - **Two of the three new tests fail on the unfixed line and the third is the control** — a strike in between really does arm it again. And
   the control had to drain a queue first: `_apply_audio_anchor` throws both audio queues away on the frame after a resume, deliberately, so a
   strike put there proves nothing either way.
+
+## A Longer Wait Was Not A Better Pitch
+
+`COLLECT_FRAMES` was 12 -- 151 ms at 44.1 kHz -- on the assumption that later frames are more settled. Swept over the eight
+play-along takes this repo carries a tab for (1440 written notes; alignment and tempo fitted ONCE at 12, so a collector that
+changes the strikes cannot also choose the grid it is judged against):
+
+| COLLECT | pipeline | HIT | CLOSE | heard as itself | wrong-chord gap |
+|---|---|---|---|---|---|
+| **12** | 151 ms | 946 | 18 | 363 | 61.5 points |
+| **9** | 116 ms | 950 | 17 | 362 | 61.5 |
+| 8 | 104 ms | 953 | 14 | 361 | 59.8 |
+| 7 | 93 ms | 959 | 11 | 359 | 57.7 |
+| 6 | 81 ms | 958 | 10 | **337** | -- |
+
+**Shorter is slightly MORE accurate**: by 151 ms the next note of a fast passage is already sounding, so the median of the last
+frames is taken from audio the strike no longer owns.
+
+- **Nine is the shortest wait at which nothing measured moves for the worse.** Below it the price is paid in the one direction
+  this project must not pay in: a less settled pitch comes back unpitched more often and the strum credit then turns a WRONG
+  chord green -- `check_power_chord_credit.py` loses 1.7 points of its conviction gap at 8 and 3.8 at 7.
+- **Seven is the arithmetic floor** (`SKIP_FRAMES + MEDIAN_LAST`: the shortest wait that still gives the median every frame it
+  asks for), and at six "heard as itself" collapses because the median is thinner than it is written to be. So the floor is
+  reachable and costs conviction; nine costs nothing.
+- **It buys nothing off the offset the player dials in** -- see the corrected paragraph in the latency wizard's chapter. What it
+  buys is evidence arriving 35 ms sooner against a late window now sitting on its 150 ms floor, so about 17 ms more headroom.
+- All five regression controls pass unchanged. The numbers live in `input.py` beside the constant, because that is where the next
+  person to doubt it will be standing.
+
+## The Run Log Was Buried In The Drawing Code
+
+412 lines of `_write_run_log` sat inside `PlayingScreen` -- 327 methods, 466 fields, three views, the HUD, the footer, the help
+page and the sync panel -- so the one file every diagnosis in this project depends on lived in the class that draws pictures.
+`pickhero/run_log.py` now, with the four things only it ever called; `scrolling.py` 11967 -> 11481 lines.
+
+- **Nothing about what it WRITES changed**, and that is what the 21 existing call sites in five test files hold. The format is
+  read back by `tools/coach.py` and by `sweep_onset_threshold.py --run-log`, which treats a run log as a tab.
+- **The screen keeps `_write_run_log(fh)` as the seam**, because a run log is written ABOUT a screen. A test asserts it is three
+  lines of delegation: a second implementation there is how the module and the screen come to write different logs.
+- **Two names stay where they are and are borrowed at call time**, because the cycle can only be closed there --
+  `AUDIO_CLOCK_SLACK_MS`, which the tracking loop owns, and `_engraver_state`, which `tools/doctor.py` also imports from
+  `scrolling`.
+- **`pickhero.run_log` is named in `pickhero.spec`**: it is reached only from inside a function, so nothing in the static graph
+  sees it, and `tests/test_spec.py` demands it for exactly that reason.
+- **`FRAME_BUDGET_MS` was defined twice**, same value, two comments -- one answer with two owners, found on the way past.
