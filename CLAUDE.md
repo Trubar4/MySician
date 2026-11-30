@@ -126,10 +126,10 @@ Two more that are stated once and are load-bearing everywhere:
 
 ## Which Input Of The Interface The Guitar Is In
 
-`_audio_callback` was written to downmix every channel "so the guitar is picked up no matter which interface input (1 or 2) it is plugged
-into" — and `_resolve_input_settings` asked for **mono first, then stereo**, which takes that chance away: Windows then hands over input 1
-alone and a guitar in input 2 arrives as silence. A stream that opens, a meter that reads nothing, and no error anywhere to say why. The two
-halves of the file contradicted each other and the resolver won.
+`_audio_callback` downmixed every channel "so the guitar is picked up no matter which interface input it is plugged into" — and
+`_resolve_input_settings` asked for **mono first, then stereo**, which takes that chance away: Windows hands over input 1 alone and a guitar in
+input 2 arrives as silence. A stream that opens, a meter that reads nothing, and no error to say why. The two halves of the file contradicted
+each other and the resolver won.
 
 - **Stereo is probed first now**, falling back to mono for a device that really has one input.
 - **The channel is chosen, not averaged.** The mean would halve a guitar sitting in one input — 6 dB given away, where the pitch starts
@@ -156,15 +156,15 @@ tab as a prior. For each expected note it scores competing pitch hypotheses on t
   verdict at all. Two things keep a trimmed window honest: the analysis floor rises with `MIN_HZ_SECONDS / T`, since a short window cannot
   separate a semitone low down; and the intruder tier — the one that convicts a string whose expected note is masked — is allowed only at the
   full length, having been fitted there.
-- **`MIN_WINDOW_MS` was stale for a whole cycle, and the sweep is what hid it.** It was fitted at 280 ms back when the analysis floor was a
-  fixed 150 Hz. `MIN_HZ_SECONDS` then made shorter windows honest, but nobody lowered the constant — and `sweep_chord_window.py` could not
-  report the winnings because it gated on the very value it was meant to test, printing "below floor" with nothing judged. The sweep now lifts
-  the floor for the duration of its run and reaches well below it. Re-measured: no false alarm anywhere from 190 ms up, the first at 180 ms.
-  **Any constant a tool is supposed to question must not also gate that tool.**
+- **`MIN_WINDOW_MS` was stale for a whole cycle, and the sweep is what hid it.** Fitted at 280 ms when the analysis floor was a fixed 150 Hz;
+  `MIN_HZ_SECONDS` then made shorter windows honest and nobody lowered the constant — and `sweep_chord_window.py` could not report the winnings
+  because it gated on the very value it was meant to test, printing "below floor" with nothing judged. It lifts the floor for its own run now
+  and reaches well below it. Re-measured: no false alarm from 190 ms up, the first at 180 ms. **Any constant a tool is supposed to question must
+  not also gate that tool.**
 - **Thresholds are calibrated, not guessed** — see `tools/analyze_reference.py`, `tools/sweep_chord_window.py` and `reference_recordings/`.
-  Re-fit them with real takes rather than tuning by feel; `tools/record_reference.py` records a labelled set including deliberately wrong takes,
-  which the calibration needs. Current state on that set: 33 strings judged, 0 false alarms, 7/7 deliberate one-fret errors caught at the full
-  window, and 0 false alarms at every window length down to 190 ms.
+  Re-fit them with real takes rather than by feel; `tools/record_reference.py` records a labelled set including deliberately wrong takes, which
+  the calibration needs. Current state on that set: 33 strings judged, 0 false alarms, 7/7 deliberate one-fret errors caught at the full window,
+  and 0 false alarms at every length down to 190 ms.
 
 ## Chords That Produce No Pitch
 
@@ -174,14 +174,13 @@ strings up** — an open A minor produced none in five strikes. Scored on pitch 
 which is the "chords are not recognised" the player reports. It is not a speed problem: a fast single-note riff detects 47 of 49 and fast
 power chords 38 of 39.
 
-- **An unpitched strike credits a written chord of `MIN_UNPITCHED_CHORD_STRINGS` (2) strings or more.** It was 3 for one cycle, on the
-  argument that a pitchless strike is rare below three strings and crediting it would be leniency bought with nothing. The rate was right and
-  the conclusion was wrong: a two-string power chord goes pitchless on **16-20 %** of strikes, which is one in five of every chord in a metal
-  song, and the question was never the rate but whether a wrong finger still shows. Re-measured through the real path
-  (`tools/check_chord_credit.py`, power-chord takes now part of it): correct E5 **8/10 → 10/10**, G5 8/10 → 10/10, palm-muted E5
-  **16/20 → 20/20**, fast E5 76/78 → 78/78 — and every deliberate one-fret error still caught, the palm-muted wrong take convicting **more**
-  strings (6 → 10), not fewer. A single written note stays uncredited: a lone note with no pitch is what a dead note is for, and that path
-  already exists.
+- **An unpitched strike credits a written chord of `MIN_UNPITCHED_CHORD_STRINGS` (2) strings or more.** It was 3 for one cycle, on the argument
+  that a pitchless strike is rare below three strings so crediting it would be leniency bought with nothing. The rate was right and the
+  conclusion wrong: a two-string power chord goes pitchless on **16-20 %** of strikes, one in five of every chord in a metal song, and the
+  question was never the rate but whether a wrong finger still shows. Re-measured through the real path (`tools/check_chord_credit.py`,
+  power-chord takes now part of it): correct E5 **8/10 → 10/10**, G5 8/10 → 10/10, palm-muted E5 **16/20 → 20/20**, fast E5 76/78 → 78/78 — and
+  every deliberate one-fret error still caught, the palm-muted wrong take convicting **more** strings (6 → 10), not fewer. A single written note
+  stays uncredited: a lone note with no pitch is what a dead note is for, and that path already exists.
 - **The fifth of a power chord can never be confirmed, and that is not the same as never being checked.** Its partials are a subset of the
   root's, so a correctly played fifth is unprovable — but a fifth on the wrong fret sounds a different pitch, whose own partials convict it
   normally. That is why crediting a two-string shape is safe, and it is what the four error takes in `check_chord_credit.py` hold in place.
@@ -225,13 +224,13 @@ advances at 0.8 of it. `song = recorded x tempo` is only a position when both ar
 by `elapsed x change` — growing for the rest of the song, and not something `K` can take back. Strikes already queued at the moment of the
 change were stamped under the old speed and are dropped rather than read under the new one.
 
-**The latency compensation is a real-world delay and has to be scaled too.** `audio_latency_offset_ms` is the sound card's buffer plus
-aubio's analysis window — a fixed number of SAMPLES, indifferent to the practice speed. It was added to the song-time equation unscaled, so
-at 70 % it over-corrected by 30 % of itself. Measured on the player's own 70 % run with a −220 ms offset: every strike landed **114 ms before
-its note**, 66 of that this bug — a third of the 200 ms hit window, spent before they had played anything; scaled it comes back to −48 ms. At
-50 % it would be 110 ms, over half the window. Slowing a song down is what you do when a passage is too hard, and it was quietly making the
-scoring harder. `_sync_offset_song_ms()` is now the only reader; `K` measures in song time and therefore divides before storing, so an offset
-calibrated at one speed still holds at every other.
+**The latency compensation is a real-world delay and has to be scaled too.** `audio_latency_offset_ms` is the sound card's buffer plus aubio's
+analysis window — a fixed number of SAMPLES, indifferent to the practice speed — and was added to the song-time equation unscaled, so at 70 % it
+over-corrected by 30 % of itself. Measured on the player's own 70 % run with a −220 ms offset: every strike landed **114 ms before its note**,
+66 of that this bug — a third of the 200 ms hit window, spent before they had played anything; scaled it comes back to −48 ms, and at 50 % the
+error would be 110 ms. Slowing a song down is what you do when a passage is too hard, and it was quietly making the scoring harder.
+`_sync_offset_song_ms()` is the only reader; `K` measures in song time and divides before storing, so an offset calibrated at one speed holds at
+every other.
 
 `AudioCapture.start()` builds a **new** stream and a new ring every time. Called on a capture that is already running — which is what the
 signal meter before the count-in does — the old stream is never closed and keeps writing into the same ring, so the counter advances at twice
@@ -2366,8 +2365,8 @@ Two guards, and they fix different halves:
 
 ## A Break Is Not An Outlier
 
-"Ich lade den gleichen Song und das identische GP-File, habe aber Probleme, dass es Sync ist." So it was measured, on the three songs to
-hand, before anything was touched:
+"Ich lade den gleichen Song und das identische GP-File, habe aber Probleme, dass es Sync ist." Measured on the three songs to hand before
+anything was touched:
 
 | | usable windows | covered | what the map claimed |
 |---|---|---|---|
@@ -2379,20 +2378,16 @@ hand, before anything was touched:
 another — that took 4, 12 and 17. The **outlier** filter took Godsmack from 35 to 11 and What's Up from 24 to 5, with its tolerance pinned
 at the three-second ceiling, which means the readings genuinely disagreed by seconds.
 
-**They disagreed because the curve has STEPS, not a slope.** Godsmack's raw readings: `1:06 → +11.19 s`, `1:36 → −1.89 s`. Thirteen
-seconds, in thirty. That is not a recording running fast; that is thirteen seconds of music one of them has and the other does not — a
-repeat, an added bar, or a window that matched the wrong chorus.
+**They disagreed because the curve has STEPS, not a slope** (Godsmack: `1:06 → +11.19 s`, `1:36 → −1.89 s`, thirteen seconds in thirty).
+That is not a recording running fast; it is music one of them has and the other does not — a repeat, an added bar, or a window that matched
+the wrong chorus. One straight line was fitted to the whole song, so everything after the first step was, correctly by its own logic, an
+outlier: the line described the first minute and the remaining three and a half were extrapolated from it.
 
-**A single straight line was fitted to the whole song**, so everything after the first step was, correctly by its own logic, an outlier.
-The line described the first minute and the remaining three and a half were extrapolated from it.
+### What changed: three filters, not one line
 
-### What changed
-
-Three filters now, answering three different questions:
-
-- the **margin**: this window could not tell one chorus from another;
-- the **breaks**: the two stopped being the same piece of music HERE, so stop fitting and start again;
-- the **residual, within a section**: this one window disagrees with the others around it.
+Three filters, answering three different questions: the **margin** (this window could not tell one chorus from another), the **breaks** (the
+two stopped being the same piece of music HERE, so stop fitting and start again), and the **residual within a section** (this one window
+disagrees with the others around it).
 
 A break is told from an outlier by what drift could do. Neighbouring windows are 6 s apart and drift is bounded at 5 %, so drift can move
 them by 0.3 s; a jump past a second is not a speed. **And a break is the curve moving and STAYING moved** — a section shorter than four
@@ -2408,23 +2403,18 @@ them cost 12 readings and a minute and a half of coverage.
 
 **What's Up is the important row.** Four chords repeated for four minutes; its windows match +9.9, −34.4, −6.2 and +21.1 s. It used to
 store a map claiming −3.02 % drift and 5.1 s of correction, **and that map looked exactly as measured as a good one**. A reading that
-keeps under a third of a song's windows is now refused outright and the panel says so, with what to do instead. Not thin — wrong.
-
-**And where the two part company is named**, because "29 of 47 windows usable" is a number nobody can act on and "1:29 (−8.8 s)" is a
-place to put a point.
+keeps under a third of a song's windows is now refused outright and the panel says so, with what to do instead. Not thin — wrong. And
+**where the two part company is named**, because "29 of 47 windows usable" is a number nobody can act on and "1:29 (−8.8 s)" is a place to
+put a point.
 
 ### And the loudest finding was not in the algorithm at all
 
-**Thunder's tab is 6:21 long and the recording is 4:40.** 248 bars at 156 BPM against a 4:40 file — a 27 % difference. The tab the player
-replaced it with is 4:40 in 91 bars at 78 BPM, and matches the recording **to a tenth of a second**. They are two different transcriptions
-of one song, and no offset, rate or map can bridge that.
-
-A whole session went on Thunder's sync — the drifting solo, the extrapolation past 3:22, the `Shift+S` workflow, two real bugs in
-`SyncMap` — and **nothing on screen ever compared the two numbers**. The check is one subtraction. It is now the first thing the listening
-says, in different words from every other verdict, because it is the only one that means "go and get another file" rather than "place a
-point".
-
-Measured across every song the player has, with the new Thunder tab in place:
+**Thunder's tab is 6:21 long and the recording is 4:40** — 248 bars at 156 BPM against a 4:40 file, 27 % apart. The tab the player replaced
+it with is 4:40 in 91 bars at 78 BPM and matches the recording **to a tenth of a second**. Two different transcriptions of one song, and no
+offset, rate or map can bridge that. A whole session went on Thunder's sync — the drifting solo, the extrapolation past 3:22, the `Shift+S`
+workflow, two real bugs in `SyncMap` — and **nothing on screen ever compared the two numbers.** The check is one subtraction, and it is now
+the first thing the listening says, in different words from every other verdict, because it is the only one that means "go and get another
+file" rather than "place a point".
 
 | tab | tab length | recording | apart |
 |---|---|---|---|
@@ -2435,29 +2425,26 @@ Measured across every song the player has, with the new Thunder tab in place:
 | Thunder (old) | **6:21** | 4:40 | **27 %** |
 | Thunder (new) | 4:40 | 4:40 | **0 %** |
 
-And with the right tab, Thunder needs almost nothing from the map: **39 of 44 windows usable, 0:00–4:37 of 4:37 covered, offsets between
-−1.4 s and −0.7 s** — seven hundred milliseconds of drift over the whole song, against the 13 seconds the old tab implied.
+With the right tab Thunder needs almost nothing from the map: **39 of 44 windows usable, 0:00–4:37 of 4:37 covered, offsets between −1.4 s
+and −0.7 s** — seven hundred milliseconds of drift over the whole song against the 13 seconds the old tab implied.
 
-**One more thing this found, in the reporting rather than the measurement.** A section can be big enough to fit and still hold a wrong
-match at its edge: Thunder's first 36 s hold six readings, two at +1.2 s and four at −23.5 s. Comparing raw section endpoints reported a
-24.9 s break that the stored points do not contain, and **a break the map does not have is a line that lies**. Breaks are read off the
-readings the map is built from.
+**One more thing this found, in the reporting rather than the measurement.** A section can be big enough to fit and still hold a wrong match
+at its edge: Thunder's first 36 s hold six readings, two at +1.2 s and four at −23.5 s. Comparing raw section endpoints reported a 24.9 s
+break that the stored points do not contain, and **a break the map does not have is a line that lies**. Breaks are read off the readings the
+map is built from.
 
 ### Taking Songsterr's own map — and what it turned out to be worth
 
-The player gets almost all his tabs from Songsterr, so the obvious move was to take their per-bar map instead of measuring one. Their meta
-and video-points replies for Thunder, read for real:
+The player gets almost all his tabs from Songsterr, so the obvious move was to take their per-bar map instead of measuring one. Their
+replies for Thunder, read for real: `api/meta/2333598` gives a `revisionId` and `aiGenerated: true` (this tab was transcribed FROM the
+audio, which is why it fits it), and `api/video-points/2333598/3088787/list` gives three entries of **91 points each** against a tab of
+**91 bars**, with bar lengths of 3.02 to 3.18 s against a written 3.077 — real per-bar timing and not a tempo restated. The three videos
+carry **the same curve shifted by a constant** (exactly −25.15 and −23.25 s on all 91 points), so the shape is the data and the video is
+irrelevant: the constant belongs to whatever recording the player has, and is found by warping the tab through the map and measuring what is
+left (`align_to_bar_times`), which reuses the listening rather than inventing a second way to compare two things.
 
-- `api/meta/2333598` → `revisionId`, and `aiGenerated: true` — this tab was transcribed FROM the audio, which is why it fits it.
-- `api/video-points/2333598/3088787/list` → three entries, **91 points each**, against a tab of **91 bars**. Bar lengths run 3.02 to 3.18 s
-  against a written 3.077, so it is real per-bar timing and not a tempo restated.
-- The three videos carry **the same curve shifted by a constant** — exactly −25.15 and −23.25 s on all 91 points, to the last decimal. So
-  the shape is the data and the video is irrelevant; the constant belongs to whatever recording the player actually has, and is found by
-  warping the tab through the map and measuring what is left (`align_to_bar_times`), which reuses the listening rather than inventing a
-  second way to compare two things.
-
-**And then it lost.** Measured on the player's own Thunder recording, scored only on readings each map had NOT been fitted to — our own
-map is built from these windows, so an in-sample number would have flattered it by a factor of five:
+**And then it lost.** Measured on the player's own Thunder recording, scored only on readings each map had NOT been fitted to — our own map
+is built from these windows, so an in-sample number would have flattered it by a factor of five:
 
 | | held-out half 0 | held-out half 1 |
 |---|---|---|
@@ -2466,62 +2453,46 @@ map is built from these windows, so an in-sample number would have flattered it 
 | **our own listening** | **16 ms** | **8 ms** |
 
 The prediction going in was that Songsterr's map would beat the measurement and make the DTW work unnecessary. **It is five to ten times
-coarser.** Their points are timestamps into a YouTube re-upload, and their own transcription pipeline carries its own error; our chroma
+coarser**: their points are timestamps into a YouTube re-upload and their own transcription pipeline carries its own error, where chroma
 correlation against the actual file has neither problem.
 
-**And What's Up broke two things in it that Thunder could not have.** Thunder's three videos carry one curve shifted by a constant, so any
-entry would do and the first build took the longest. What's Up's six entries carry **three different timelines**: the main video has 72
-points over 253 s, the backing tracks 78 over 278 s. They are different cuts of the piece, and **the longest is the wrong one** — the
-player's recording is 4:13. So every candidate comes back from the fetch now and each is tried against the recording; the one the windows
-agree about wins. Which of them is the right video is a question only the recording can answer.
+**And What's Up broke two things in it that Thunder could not have.** Thunder's three videos are one curve shifted, so any entry would do and
+the first build took the longest. What's Up's six entries carry **three different timelines** — the main video 72 points over 253 s, the
+backing tracks 78 over 278 s — which are different cuts of the piece, and **the longest is the wrong one**: the player's recording is 4:13.
+So every candidate comes back from the fetch and each is tried against the recording; the one the windows agree about wins, because which is
+the right video is a question only the recording can answer.
 
-**The second thing it broke turned out to be a rule, not a revision.** None of the three timelines matched the tab's 80 bars, and the
-first answer was "your tab is an older revision — download it again". He did, and got the same 80 bars. The tab is not wrong:
+**The second thing it broke turned out to be a rule, not a revision.** None of the three timelines matched the tab's 80 bars, and the first
+answer was "your tab is an older revision — download it again". He did, and got the same 80 bars:
 
     80 bars, of which bar 0 and bars 70-79 carry no note on ANY pitched track
     the last note is at 4:15, and the clock runs to 4:55
     Songsterr times the 72 that have music in them
 
-A Guitar Pro export is regularly **padded out to the end of the sheet**. So a map of fewer bars than the tab is accepted when every bar
-past it is empty (`_covers`) — and on What's Up that map fits: it picks the 72-point main video over the 78-point backing one, **21 of 39
+A Guitar Pro export is regularly **padded out to the end of the sheet**, so a map of fewer bars than the tab is accepted when every bar past
+it is empty (`_covers`) — and on What's Up that map then fits: it picks the 72-point main video over the 78-point backing one, **21 of 39
 windows agree with it to 17 ms**, and the offsets run −0.1 s to +11.2 s, which is the 3.5 % the recording really runs at. Refusing on the
-count alone threw away a map that was right.
+count alone threw away a map that was right. A map with MORE bars than the tab, or one that stops inside the music, is still refused rather
+than stretched — stretching would be silent and wrong everywhere after the first difference — and the line names the counts on offer, because
+"Songsterr times 72 or 78 bars and this tab has 80" is a thing to act on where "a different revision" is not. **And the clock explains
+itself**: *"this tab runs to 4:55 but its last note is at 4:15 — 10 empty bars at the end"* is in the sync panel, because that number is the
+one he compared against YouTube three times before concluding he had the wrong file.
 
-**And the clock now explains itself.** "This tab runs to 4:55 but its last note is at 4:15 — 10 empty bars at the end" is in the sync
-panel, because that number is the one he compared against YouTube three times before concluding he had the wrong file.
-
-**The old finding, for the record:**  a map with MORE bars than the tab, or one that stops inside the music, is still refused rather than stretched — stretching
-it would be silent and wrong everywhere after the first difference — and the line names the counts on offer, because "Songsterr times 72 or
-78 bars and this tab has 80" is a thing to act on and "a different revision" on its own is not.
-
-**What it is for is the songs the listening cannot read at all.** What's Up is four chords repeated for four minutes and its windows match
-+9.9, −34.4, −6.2 and +21.1 s — a made map does not care that a song repeats itself, and a windowed search can do nothing else. So the
-listening is asked first and Songsterr only when it comes back empty, and the panel never dresses one up as the other: it says which
-measurement is under the song, and that this one is the coarser.
+**What it is for is the songs the listening cannot read at all.** A made map does not care that a song repeats itself, and a windowed search
+can do nothing else. The panel never dresses one up as the other: it says which measurement is under the song, and that this one is the
+coarser.
 
 **And the player decides which measurement runs, not the app.** The first build made the bar map an automatic fallback — used when the
 listening judged ITSELF unreadable and never otherwise — and then added `Alt+S` as a one-off override on top. He read that exactly right:
-*"Ich habe das Gefühl es entscheidet noch immer selbst."* He was right. Asking the listening whether the listening worked is a circle with
-the player outside it, and a one-off override does not let him back in — it just lets him interrupt.
+*"Ich habe das Gefühl es entscheidet noch immer selbst."* Asking the listening whether the listening worked is a circle with the player
+outside it, and an override does not let him back in, it only lets him interrupt. So it is one setting with four answers, per song, which
+`Ctrl+S` obeys: **auto** (the default — see "Two Measurements, One Failure Each", which later made it the MAP first and the listening as the
+fallback), **listen only**, **Songsterr's bar map only**, and **by hand only**, where Ctrl+S does nothing and says so. `Alt+S` walks the four
+and names the one it lands on; neither "only" answer falls back to the other, because falling back would be the app deciding again. The sync
+panel names the source in force, the stored link and the key that changes them — it was written down only in the help page.
 
-So it is one setting with four answers, per song, and `Ctrl+S` obeys it:
-
-| | what Ctrl+S does |
-|---|---|
-| **listen, then Songsterr if that fails** | the old behaviour, and the default, because a song nobody has decided about has to do something |
-| **listen only** | never asks Songsterr, even with nothing to show for it |
-| **Songsterr's bar map only** | never listens, even when the map does not fit |
-| **by hand only** | Ctrl+S does nothing and says so |
-
-`Alt+S` walks the four and names the one it lands on. Neither of the two "only" answers falls back to the other: falling back would be the
-app deciding again, which is the thing that was reported. The sync panel names the source in force, the stored link, and the key that
-changes them — it was written down only in the help page.
-
-The first build made it an automatic fallback only — used when the listening judged itself
-unreadable and never otherwise — which left a player who can HEAR that the listening got it wrong with nothing to press. "Where it works"
-is a judgement the listening makes about itself, and that is not the last word. `Ctrl+U` takes the link off the clipboard — the app has no text field and building one for a URL somebody just copied out of their browser
-is a screen nobody wants. A map whose bar count differs from the tab's is refused rather than stretched: it is a different revision, or the
-repeats written out differently, and stretching it would be silent and wrong everywhere after the first difference.
+`Ctrl+U` takes the link off the clipboard, because the app has no text field and building one for a URL somebody has just copied out of their
+browser is a screen nobody wants.
 
 ### One ENTER Fetches The Song, Not The Tab
 
@@ -8674,9 +8645,8 @@ index. An index would also be the wrong thing to store: SDL renumbers its device
   have never travelled. An interface is not a player.
 - **The doctor says the choice is unmade** and names the row, rather than printing the default as though it were a decision.
 
-**What this does NOT do is diagnose the Mac.** It has never been reproduced here -- there is no audio device on this machine -- and *"der Ausgang
-wird nicht erkannt"* reads two ways: an app stuck on a device the system has left, or an app following a default that is silent on that one
-interface. The picker settles it from the player's side in one keypress either way, and the next run log names what was chosen.
+**It still diagnoses nothing** -- the same two readings as the chapter above, neither reproducible here. What the picker adds is that one
+keypress settles it from the player's side either way, and the next run log names what was chosen.
 
 ## The Synth Read The Rate Once, And Shift+A Can Change It
 
