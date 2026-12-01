@@ -102,7 +102,7 @@ the file records it. Read these first; they are what to check before building an
 |---|---|
 | **18x** | **Absence of evidence is not evidence.** The commonest thing in this signal path is nothing at all -- no pitch, no window, no strike. A rule may acquit on silence and may never convict on it. `chord_verify` marks a string wrong only on positive evidence of a WRONG pitch; the rescue only ever acquits; a drained verdict abstains from both sides of every count. |
 | **15x** | **One plan, many readers.** Two pieces of code answering one question come to answer it differently, and the one that decides is never the one that does the work. Found at the repeats, the transpose, the shifted keys, the per-song settings, the capability check against the permission check, `FRAME_BUDGET_MS` defined twice. The fix is always one implementation, never two that agree today. |
-| **13x** | **A tool that measures itself.** Every single time, the tell was a CONTROL that came back wrong -- a damped take gaining notes, a known-good song reading 16 %, a sweep gated on the very value it was testing, a margin filter switching itself off and looking like an improvement, a drift read with the median where the span was the question. Before believing any measurement, check that its control can still fail -- and that the project has not already built the instrument. |
+| **14x** | **A tool that measures itself.** Every single time, the tell was a CONTROL that came back wrong -- a damped take gaining notes, a known-good song reading 16 %, a sweep gated on the very value it was testing, a margin filter switching itself off and looking like an improvement, a drift read with the median where the span was the question, a gap filter rejecting exactly the frames that carried the audio. Before believing any measurement, check that its control can still fail -- and that the project has not already built the instrument. |
 | **10x** | **A feature that cannot be seen working is indistinguishable from one that does not work.** `D` wrote a file and said nothing. The automatic gate shipped inert. The sync source decided in secret. The help page drew three sections off the bottom edge. Three measurements in a row were taken of settings that were not on. Whatever it does, say it -- on the screen where it applies, in the words the log will use. |
 | **7x** | **Nothing inside the run-to-run spread is a finding.** On these machines a frame time swings by a factor of two in one condition; so does `frames_uneven_percent`. A single run of anything carries that, and a change has to clear it before it is a change. This rule was written down and then broken three times in the same session. |
 | **7x** | **Tested and used by nobody.** `system_pitch`, `PAPER`, `_mp3_plan`, `Tracked.bar_gap`, `_rest_hud_text`, `MIN_SYNC_SPAN_MS`, `_mp3_rate` -- each had a test, a docstring and no caller. Delete it with the rule it existed for, or it will be read as live. |
@@ -3934,7 +3934,13 @@ pickhero/
 - `tests/test_tempo_sections.py` — the run split by the speed each stretch was played at, the strip tick, and that the completion screen says it
 - `tests/test_level_report.py` — the verdict on a run's input level, the automatic gate surviving a keypress, and the clock ratio not counting pauses; four of its tests fail on the unfixed code
 - `tests/test_take.py` — recording a take from inside the app: the real audio callback drives it, a stalled write loses blocks instead of blocking, the manifest is the shape the analysis tools already read, and the audio-to-song mapping is marked whenever it moves (driven through the real `update()`, including across a pause); ten of its tests fail on the unfixed code
-- `tests/test_room_and_clock.py` — the room as the quietest stretch rather than the average of the count-in, and the clock ratio driven through the real `update()` (which is where the first fix missed it); nine of its ten fail on the unfixed code, and the tenth is the control
+- `tests/test_room_and_clock.py` — the room as the quietest stretch rather than the average of the count-in, and the clock ratio driven
+  through the real `update()` (which is where the first fix missed it); nine of its ten fail on the unfixed code, and the tenth is the
+  control. Plus the two tolerances read in BLOCKS rather than milliseconds, against a capture that hands over 100 ms at a time the way
+  the player's Mac does: four of those eight fail on the unfixed rule, and two of the four that pass assert the old rule's own fault
+- `tests/test_input_latency.py` — what the input stream is asked to negotiate, what it really opened with, and how much it hands over at
+  once: the fall-back for a device that refuses it (and that a device which will not open at all still raises), the block as the floor,
+  and that nothing unusable out of PortAudio reaches the tolerances derived from it
 - `tests/test_chord_shape_cost.py` — that no frame derives a chord shape, that the map really holds them, and that the log names what it was drawing; seven of its eight fail on the unfixed code
 - `tests/test_resampler.py` — what survives a resample and what arrives that was never played; seven of its tests fail on linear interpolation
 - `tests/test_loader.py` — load a reference GP5 file, verify extracted notes match expected
@@ -10788,3 +10794,68 @@ deliberate errors; `check_ringing_rescue` damped takes +0; `check_subharmonic_re
 decimal; `check_power_chord_credit`'s conviction gaps go **63.7 → 65.0**, 56.0 → 52.1 and 61.5 → 60.7 points -- one better, one worse,
 one unchanged, all three far inside the bound, which is the honest shape of it rather than a win. The run log carries
 `stamps_from_the_attack`, because a share that collapses is the one thing that would quietly bring the old bias back.
+
+## The App Asked For 512 Samples And Was Handed Nine Blocks At A Time
+
+*"Audio klingt immer noch schlecht"*, three builds running, and the answer was in a line of his own Mac run log that is not about sound
+at all:
+
+```
+audio_clock_ratio      11.5813   (+10581.3 ms per second over 111 s measured, 1367 frame(s) skipped as gaps)
+audio_clock_pulled_ms  6250      worst error 78 ms (slack 25)
+```
+
+**A ring supposedly delivering 9.6 s of audio over 111 s of song**, on a run with `dropped_buffers 0`, 492 strikes heard,
+`level_verdict fine` and `clock_ratio 1.0000`. Every control in the log disagrees with the one number, which is the fourteenth time
+that tell has been the diagnosis here.
+
+**Two counts in the same log say what really happened**, and they are independent:
+
+| | |
+|---|---|
+| 1367 rejected frames over 137 s | **9.96 a second → a 100 ms block** |
+| `worst_note_backlog 9` | **nine hops delivered at once → 104 ms** |
+
+`sd.InputStream` was given a `blocksize` and **never a `latency`**, so sounddevice's default -- `high` -- decided, and on CoreAudio that
+is not a small number. The app asked for 11.6 ms and was handed about nine of them in a burst.
+
+- **The stamp is innocent, and that is what makes the rest of it pure damage.** A strike is stamped from the ring's own sample counter
+  and is exact whenever it arrives. What the block ruins is everything the MAIN thread reads about audio time *between* two frames.
+- **The gap filter kept exactly the frames with no information in them.** `AUDIO_CLOCK_GAP_SLACK_MS` is 50 ms: at a 100 ms block the
+  frame where audio ARRIVED reads 100 against a 17 ms frame and is rejected, while the four frames where none did read 0 against 17 and
+  are accepted. So the ratio was built from the still frames. Hence 11.58 rather than 1.00.
+- **And the pull chased a sawtooth four times its own slack.** `AUDIO_CLOCK_SLACK_MS` is 25 ms, written as "twice a block" when a block
+  was 11.6. Against a 100 ms block it fired on nearly every frame and put **6.25 s of cumulative correction, worst error 78 ms**, into
+  the one offset every strike is stamped against -- correcting a quantisation that had nothing behind it.
+
+**Both constants are one quantity, and it is not a number of milliseconds.** They are multiples of the delivery block now
+(`AUDIO_CLOCK_SLACK_BLOCKS` 2, `AUDIO_CLOCK_GAP_SLACK_BLOCKS` 4), with **the millisecond constants kept as FLOORS** -- so the machine
+they were measured on is unchanged to the millisecond, and only a device that delivers more widens them. `_audio_clock_slacks` is the
+one reader.
+
+- **The block comes from PortAudio, not from an estimator.** The negotiated latency is an upper bound on how much can arrive at once,
+  floored by the callback block (nothing is delivered in less than one) and **capped at `MAX_DELIVERY_MS` (150)**: everything
+  downstream scales its tolerances by this, so a device reporting a silly number must not be able to make the clock loop blind. The
+  player's Mac measured about 100, so the cap is headroom over the worst thing seen rather than a fitted bound -- and it is the ONLY
+  rule, because a second "silly enough to ignore entirely" bound would be two answers to one question and would hand an obviously
+  broken device the tighter tolerance of the two.
+- **`input_latency` defaults to "low"**, which is a no-op where the blocks are already small -- his Windows laptop reads
+  `audio_clock_ratio 1.0009` -- and the fix where they are not. What it risks is dropped buffers, which every run log already counts,
+  so there is a settings row (**Input buffer**) to put it back and a number to judge it by.
+- **A device that refuses the latency is opened at its own and SAYS so.** A stream that does not open is a song with no input at all,
+  which is far worse than one with a bigger buffer; and a log printing the REQUEST would name a buffer the device never gave it -- the
+  rule `output.describe()` already follows for the mixer.
+- **`input_delivery` is its own run-log line**, beside `input_device` for the reason `output_device_rate` is: which device and how it
+  delivers are two questions fixed in two places, and said as one sentence neither is readable. It carries both slacks, because a
+  tolerance that moves with the device cannot be looked up.
+
+**What is NOT claimed: that this shortens the ~200 ms he compensates by hand.** The ring's time base is correct relative to capture, so
+a burst delays DELIVERY and not the stamp. Whether a smaller device buffer also shortens the real input path is plausible and
+unmeasured; the click wizard on both laptops is what would say, and it has never been run.
+
+**The lesson generalises past audio.** A constant written in absolute units for a quantity that is really *a multiple of something the
+machine chooses* does not merely lose accuracy when that machine changes -- it inverts. The gap filter did not become imprecise at a
+100 ms block; it started answering the exact opposite of the question it was written for. Three constants in this one loop are
+reasoned against "one callback block" and two of them were written as milliseconds: both said 11.6 ms out loud and neither said
+which machine's. `AUDIO_CLOCK_PULL_FRACTION` is the third and survived untouched, because a fraction of the time that passed is
+already relative to nothing the device chooses.

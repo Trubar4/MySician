@@ -140,6 +140,22 @@ def write(fh, screen) -> None:
     fh.write(f"sample_rate\t{getattr(capture, '_sample_rate', ac.sample_rate)}\n")
     describe = getattr(capture, "describe_device", None)
     fh.write(f"input_device\t{describe() if describe else '(unknown)'}\n")
+    # How much audio that device hands over at once, beside what it was
+    # ASKED for -- its own line, for the reason `output_device_rate` is:
+    # which device and how it delivers are two questions, fixed in two
+    # places, and said as one sentence neither is readable. The app asks
+    # for 512 samples (11.6 ms) and on one machine was handed nine blocks
+    # at a time, which is what made `audio_clock_ratio` unreadable and the
+    # pull chase its own quantisation. The slacks derived from it are here
+    # too: a tolerance that moves with the device cannot be looked up.
+    asked = getattr(capture, "latency_asked", "") or "(not asked)"
+    used = getattr(capture, "latency_used", "") or "(unknown)"
+    gap_slack, pull_slack = screen._audio_clock_slacks()
+    fh.write(f"input_delivery\t{getattr(capture, 'delivery_ms', 0.0):.1f} ms"
+             f" at once\tlatency {used}"
+             + (f" (asked {asked})" if used != asked else "")
+             + f", gap slack {gap_slack:.0f} ms,"
+             f" pull slack {pull_slack:.0f} ms\n")
     dropped = getattr(capture, "dropped_buffers", 0)
     busy = getattr(capture, "dropped_while_busy", 0)
     # Said apart, because they mean opposite things. A dropout while a

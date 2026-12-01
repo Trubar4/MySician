@@ -25,6 +25,7 @@ import pytest
 
 from pickhero import level
 from pickhero.config import Config
+from pickhero.ui import scrolling
 from pickhero.ui.scrolling import PlayingScreen
 from pickhero.tabs.timeline import Timeline
 from pickhero.tabs.loader import NoteEvent
@@ -63,6 +64,35 @@ class _Capture:
 
     def stop(self):
         pass
+
+    def feed(self, ms):
+        """Audio arriving, as the main thread would see it."""
+        self.heard += ms
+
+
+class _BurstCapture(_Capture):
+    """A ring that hands over `block_ms` at a time and nothing in between.
+
+    Which is what PortAudio did on the player's Mac: the app asks for 512
+    samples (11.6 ms) and `latency='high'` had it handing over about nine
+    blocks at once. Measured two ways in one run log -- 1367 frames rejected
+    by the gap filter over 137 s is ten a second, and `worst_note_backlog 9`
+    is the same number from the other side.
+    """
+
+    def __init__(self, block_ms, rate=1.0):
+        super().__init__(rate)
+        #: What `_audio_clock_slacks` reads. A real capture gets this from
+        #: the latency PortAudio reports; here it is the thing being tested.
+        self.delivery_ms = block_ms
+        self._block = block_ms
+        self._pending = 0.0
+
+    def feed(self, ms):
+        self._pending += ms
+        while self._pending >= self._block:
+            self._pending -= self._block
+            self.heard += self._block
 
 
 class TestTheRoomIsTheQuietestStretch:
@@ -156,7 +186,7 @@ class TestTheClockRatioSurvivesAPause:
             now += step
             screen._last_tick = now - step
             if screen._playing:
-                capture.heard += step * 1000.0 * device_rate
+                capture.feed(step * 1000.0 * device_rate)
             screen._update_now = now
             _patched_update(screen, now)
 
@@ -209,3 +239,114 @@ def _patched_update(screen, now):
         screen.update()
     finally:
         mod.time.perf_counter = real
+
+
+class TestTheSlackFollowsTheDeliveryBlock:
+    """A machine that hands over nine blocks at once broke both tolerances.
+
+    From the player's own Mac run (`run_Trans_Siberian_Orchestra___Carol_Of_
+    The__20261201_201907.txt`): `audio_clock_ratio 11.5813` -- a ring
+    supposedly delivering 9.6 s of audio over 111 s of song, on a run with
+    `dropped_buffers 0` and 492 strikes heard -- and `audio_clock_pulled_ms
+    6250`, worst error 78 ms, on a device whose own clock was fine.
+
+    Both numbers are one cause. `AUDIO_CLOCK_GAP_SLACK_MS` (50) and
+    `AUDIO_CLOCK_SLACK_MS` (25) were fitted against 512 samples at 44.1 kHz,
+    and at a 100 ms block the gap filter rejects exactly the frames where
+    audio ARRIVED (100 against a 17 ms frame) and keeps the ones where none
+    did (0 against 17) -- so the ratio is built from the frames that carry no
+    information, and the pull chases a sawtooth a quarter of its own slack.
+
+    The `*_BLOCKS = 0` control in each test is the old rule exactly, so every
+    one of these is shown to fail on the code before the fix.
+    """
+
+    def _screen(self):
+        """Started with the clocks already agreed, so the only error left to
+        measure is the quantisation itself."""
+        screen = PlayingScreen(_long_timeline(), config=Config())
+        screen._audio_enabled = False
+        screen._matcher = type("M", (), {"audio_offset_ms": 0.0})()
+        screen._playing = True
+        screen._playback_ms = 0.0
+        screen._last_tick = None
+        return screen
+
+    _run = TestTheClockRatioSurvivesAPause._run
+
+    def test_the_floors_are_what_a_small_block_gets(self):
+        """The machine both constants were measured on is unchanged."""
+        screen = self._screen()
+        screen._audio_capture = _Capture()
+        assert screen._audio_clock_slacks() == (
+            scrolling.AUDIO_CLOCK_GAP_SLACK_MS, scrolling.AUDIO_CLOCK_SLACK_MS)
+
+    def test_a_big_block_widens_both(self):
+        screen = self._screen()
+        screen._audio_capture = _BurstCapture(100.0)
+        gap, pull = screen._audio_clock_slacks()
+        assert gap == pytest.approx(100.0 * scrolling.AUDIO_CLOCK_GAP_SLACK_BLOCKS)
+        assert pull == pytest.approx(100.0 * scrolling.AUDIO_CLOCK_SLACK_BLOCKS)
+
+    def test_a_capture_that_says_nothing_still_answers(self):
+        """A stub, an older capture, a stream that never opened: the floors."""
+        screen = self._screen()
+        screen._audio_capture = type("C", (), {"delivery_ms": "?"})()
+        assert screen._audio_clock_slacks() == (
+            scrolling.AUDIO_CLOCK_GAP_SLACK_MS, scrolling.AUDIO_CLOCK_SLACK_MS)
+
+    def test_bursts_are_read_as_a_clock_and_not_as_gaps(self):
+        """His 11.58. Fails on the old rule: nothing is ever accumulated."""
+        screen = self._screen()
+        capture = _BurstCapture(100.0)
+        screen._audio_capture = capture
+        self._run(screen, capture, 240)
+        assert screen._audio_clock_heard_ms > 1000.0
+        ratio = screen._audio_clock_song_ms / screen._audio_clock_heard_ms
+        assert ratio == pytest.approx(1.0, abs=0.05)
+
+    def test_the_old_rule_accumulated_nothing_at_all(self, monkeypatch):
+        """The control, and it is the fault itself: with the tolerance in
+        milliseconds the frames with the audio in them are the rejected ones.
+        """
+        monkeypatch.setattr(scrolling, "AUDIO_CLOCK_GAP_SLACK_BLOCKS", 0.0)
+        screen = self._screen()
+        capture = _BurstCapture(100.0)
+        screen._audio_capture = capture
+        self._run(screen, capture, 240)
+        assert screen._audio_clock_heard_ms == 0.0
+        assert screen._audio_clock_gaps > 20
+
+    def test_the_quantisation_is_not_chased(self):
+        """`audio_clock_pulled_ms 6250` on a run that needed none.
+
+        The strike's own stamp comes from the ring's sample counter and is
+        exact whenever it arrives, so a frame-loop reading that lags by part
+        of a block is noise with nothing behind it -- and correcting it puts
+        that noise into the one offset every strike is stamped against.
+        """
+        screen = self._screen()
+        capture = _BurstCapture(100.0)
+        screen._audio_capture = capture
+        self._run(screen, capture, 240)
+        assert screen._audio_clock_pulled_ms == pytest.approx(0.0, abs=1.0)
+
+    def test_the_old_rule_chased_it_all_the_way(self, monkeypatch):
+        monkeypatch.setattr(scrolling, "AUDIO_CLOCK_SLACK_BLOCKS", 0.0)
+        screen = self._screen()
+        capture = _BurstCapture(100.0)
+        screen._audio_capture = capture
+        self._run(screen, capture, 240)
+        assert screen._audio_clock_pulled_ms > 100.0
+
+    def test_a_real_drift_is_still_tracked_through_the_bursts(self):
+        """The control that matters: the wider slack must not make the loop
+        blind. A device losing 5 % is still corrected, and still reported.
+        """
+        screen = self._screen()
+        capture = _BurstCapture(100.0)
+        screen._audio_capture = capture
+        self._run(screen, capture, 600, device_rate=0.95)
+        ratio = screen._audio_clock_song_ms / screen._audio_clock_heard_ms
+        assert ratio == pytest.approx(1.0 / 0.95, abs=0.02)
+        assert screen._audio_clock_pulled_ms > 100.0

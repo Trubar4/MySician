@@ -101,6 +101,31 @@ class AudioConfig:
     #: chose it -- see the repair in `Config.load` and `_take_gate_by_hand`.
     auto_gate_repaired: bool = False
     yin_tolerance: float = 0.15  # YIN dip threshold, NOT the confidence filter
+    #: What PortAudio is asked to negotiate for the INPUT stream: "low" or
+    #: "high". The app has always asked for 512-sample blocks and never said
+    #: anything about the latency, so sounddevice's default -- "high" --
+    #: decided, and on CoreAudio that is not a small number: measured on the
+    #: player's Mac the ring advanced in about **100 ms bursts, ten a
+    #: second** (1367 frames rejected by the clock loop's gap filter over
+    #: 137 s, and `worst_note_backlog 9`, which is nine hops delivered at
+    #: once). Two independent counts, one answer.
+    #:
+    #: 512 samples at 44.1 kHz is 11.6 ms, so the app was asking for one
+    #: thing and being handed nine. What that costs is NOT the stamp -- a
+    #: strike is stamped from the ring's own sample counter and is exact
+    #: whenever it arrives -- it is everything the MAIN thread reads about
+    #: audio time between frames, and both of the clock loop's slack
+    #: constants were fitted against an 11.6 ms block (see
+    #: AUDIO_CLOCK_SLACK_MS). The same run reported `audio_clock_ratio
+    #: 11.5813`, which is not a reading of anything.
+    #:
+    #: "low" by default because it is a no-op where the blocks are already
+    #: small -- the player's Windows laptop reads `audio_clock_ratio 1.0009`
+    #: -- and the fix where they are not. What it risks is dropped buffers,
+    #: which every run log counts, and the device may refuse it: a stream
+    #: that will not open at the asked-for latency is opened at the device's
+    #: own and SAYS so rather than failing.
+    input_latency: str = "low"
 
 
 @dataclass

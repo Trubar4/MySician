@@ -465,12 +465,27 @@ SYNC_PULL_FRACTION = 0.15
 # lands, so this costs no scroll and no frame.
 #
 # Slack first, because the error is quantised. `elapsed_ms()` advances one
-# callback block at a time (512 samples, 11.6 ms at 44.1 kHz) while the song
-# clock moves smoothly, so the error carries a sawtooth of about one block.
-# Chasing that would inject the quantisation back as jitter. Twice a block is
-# under the smallest thing that matters here (a 200 ms hit window) and the
-# real drift crosses it in four seconds.
+# delivery block at a time while the song clock moves smoothly, so the error
+# carries a sawtooth of about one block. Chasing that would inject the
+# quantisation back as jitter. Twice a block is under the smallest thing that
+# matters here (a 200 ms hit window) and the real drift crosses it in four
+# seconds.
+#
+# A FLOOR now rather than the whole answer, because the block is not a
+# constant: this was fitted against 512 samples at 44.1 kHz (11.6 ms), and on
+# the player's Mac PortAudio handed over about 100 ms at a time -- nine
+# blocks at once. At 25 ms against a 100 ms sawtooth the loop chased the
+# quantisation for the whole song: `audio_clock_pulled_ms 6250`, worst error
+# 78 ms, injected into the one offset every strike is stamped against. The
+# strike's own stamp is exact whenever it arrives, so there was nothing there
+# to correct.
 AUDIO_CLOCK_SLACK_MS = 25.0
+#: ...and in blocks, which is the quantity it was always about. Both of these
+#: are multiples rather than milliseconds so a device that hands over more at
+#: once widens them with it; the millisecond constants stay as floors, so the
+#: machine this was fitted on is unchanged to the millisecond.
+AUDIO_CLOCK_SLACK_BLOCKS = 2.0
+AUDIO_CLOCK_GAP_SLACK_BLOCKS = 4.0
 # And then it may be corrected by at most this fraction of the time that
 # really passed. 10 % is sixteen times the 0.61 % being chased -- so an error
 # that has already accumulated is gone in a few seconds -- and at 60 fps it
@@ -489,6 +504,17 @@ AUDIO_CLOCK_PULL_FRACTION = 0.10
 #: Anything past this spans something the loop never saw, and counting it is
 #: how `audio_clock_ratio` came to report a 7.6 %/s drifting device on a run
 #: whose own control says the clocks agreed throughout.
+#:
+#: And a FLOOR, for the reason above: at 50 ms against a 100 ms delivery
+#: block this filter rejected exactly the frames where audio ARRIVED (100
+#: against a 17 ms frame) and kept the four frames where none did (0 against
+#: 17), so the ratio was built from the frames that carry no information.
+#: That is how one run came to report `audio_clock_ratio 11.5813` -- a ring
+#: supposedly delivering 9.6 s of audio over 111 s of song, on a run with
+#: `dropped_buffers 0` and 492 strikes heard. The count of rejected frames
+#: was the tell and the measurement: 1367 over 137 s is ten a second, which
+#: is the block, and `worst_note_backlog 9` is the same number from the other
+#: side.
 AUDIO_CLOCK_GAP_SLACK_MS = 50.0
 
 # How much of a correction's own value a neighbouring correction is allowed
@@ -2048,6 +2074,29 @@ class PlayingScreen:
         """
         self._audio_clock_last_heard = None
 
+    def _audio_clock_slacks(self) -> tuple[float, float]:
+        """How far the two clocks may disagree before it means something.
+
+        Both tolerances are about ONE QUANTITY -- how much audio the input
+        hands over at once -- and both were written as milliseconds fitted
+        against 512 samples at 44.1 kHz. That held until a machine delivered
+        nine blocks at a time: see AUDIO_CLOCK_GAP_SLACK_MS for the run where
+        the gap filter then kept the frames with no audio in them and threw
+        away the ones that had it.
+
+        The millisecond constants stay as floors, so a device whose blocks
+        are already small is unchanged to the millisecond -- which is the
+        machine both numbers were measured on.
+        """
+        block = 0.0
+        if self._audio_capture is not None:
+            try:
+                block = float(getattr(self._audio_capture, "delivery_ms", 0.0))
+            except (TypeError, ValueError):
+                block = 0.0
+        return (max(AUDIO_CLOCK_GAP_SLACK_MS, block * AUDIO_CLOCK_GAP_SLACK_BLOCKS),
+                max(AUDIO_CLOCK_SLACK_MS, block * AUDIO_CLOCK_SLACK_BLOCKS))
+
     def _track_audio_clock(self, real_elapsed_s: float) -> None:
         """Keep the strike stamps on the song clock, sound card and all.
 
@@ -2076,10 +2125,12 @@ class PlayingScreen:
         - **It creeps, it never jumps.** A step is capped at
           `AUDIO_CLOCK_PULL_FRACTION` of the time that really passed, so a
           strike still in the queue can never be displaced wholesale.
-        - **Slack first**, because `elapsed_ms()` advances one callback block
-          at a time while the song clock moves smoothly. Inside
-          `AUDIO_CLOCK_SLACK_MS` nothing is done, or the loop would chase
-          that sawtooth and hand the quantisation back as jitter.
+        - **Slack first**, because `elapsed_ms()` advances one DELIVERY block
+          at a time while the song clock moves smoothly. Inside the slack
+          `_audio_clock_slacks` returns nothing is done, or the loop would
+          chase that sawtooth and hand the quantisation back as jitter --
+          which is exactly what it did on a machine handing over nine blocks
+          at once, for 6.25 s of pull on a run that needed none.
         - **Both directions.** A counter running fast places a strike in the
           future, which loses the note just as surely.
         - **The mp3 pull cannot fight it**: `_follow_recording` moves
@@ -2105,6 +2156,10 @@ class PlayingScreen:
             self._pause_audio_clock()
             return
         heard = self._audio_capture.elapsed_ms()
+        # Both tolerances scale with how much audio the input hands over at
+        # once, because the sawtooth they exist to ignore is one block tall
+        # and the millisecond constants were fitted against 11.6 ms of it.
+        gap_slack, pull_slack = self._audio_clock_slacks()
         # A restarted capture is a NEW ring with the counter back at zero, so
         # the difference is not time that passed -- it is a different clock.
         if (self._audio_clock_last_heard is not None
@@ -2122,7 +2177,7 @@ class PlayingScreen:
             # frame the cap truncated, any device hiccup fails the same
             # comparison, because a frame in which the two clocks disagree
             # about the LENGTH OF THE FRAME is not a reading of either.
-            if abs(heard_gap - song_gap) <= AUDIO_CLOCK_GAP_SLACK_MS:
+            if abs(heard_gap - song_gap) <= gap_slack:
                 self._audio_clock_heard_ms += heard_gap
                 self._audio_clock_song_ms += song_gap
             else:
@@ -2132,7 +2187,7 @@ class PlayingScreen:
                   + self._sync_offset_song_ms())
         error = wanted - self._matcher.audio_offset_ms
         self._audio_clock_worst_ms = max(self._audio_clock_worst_ms, abs(error))
-        if abs(error) <= AUDIO_CLOCK_SLACK_MS:
+        if abs(error) <= pull_slack:
             return
         room = real_elapsed_s * 1000.0 * AUDIO_CLOCK_PULL_FRACTION
         step = max(-room, min(room, error))

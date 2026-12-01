@@ -206,6 +206,14 @@ class SettingsMenuScreen:
                 min(MAX_LATENCY_OFFSET_MS,
                     c.audio_latency_offset_ms + step * 10))
 
+        def adjust_input_latency(step: int) -> None:
+            # Two positions, so either key flips it. A number of
+            # milliseconds is what PortAudio takes and is not what anybody
+            # holding a guitar can judge; "low" and "high" are the two
+            # answers the device really has.
+            c.audio.input_latency = (
+                "high" if c.audio.input_latency == "low" else "low")
+
         def adjust_fret(step: int) -> None:
             c.max_fret = max(1, min(24, c.max_fret + step))
 
@@ -333,6 +341,16 @@ class SettingsMenuScreen:
                          "K does the same inside a song. Left/right sets it "
                          "by hand.",
                     is_default=lambda: c.audio_latency_offset_ms == 0.0),
+            Setting("inlatency", "Input buffer",
+                    lambda: str(c.audio.input_latency),
+                    adjust_input_latency,
+                    note="How much audio the interface hands over at once. "
+                         "Low is less delay between playing a note and the "
+                         "app hearing it; high is safer on a slow machine — "
+                         "if dropped_buffers ever climbs in the run log, "
+                         "this is the row. Takes effect at the next song.",
+                    is_default=lambda: (c.audio.input_latency
+                                        == default.audio.input_latency)),
             Setting("fret", "Fret limit", lambda: f"up to fret {c.max_fret}",
                     adjust_fret,
                     note="Notes above this fret are dropped from the song. "
@@ -497,6 +515,8 @@ class SettingsMenuScreen:
             self._config.timing_window_ms = default.timing_window_ms
         elif row.key == "latency":
             self._config.audio_latency_offset_ms = 0.0
+        elif row.key == "inlatency":
+            self._config.audio.input_latency = default.audio.input_latency
         elif row.key == "fret":
             self._config.max_fret = default.max_fret
         elif row.key == "strings":

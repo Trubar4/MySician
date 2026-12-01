@@ -29,6 +29,46 @@ RING_SECONDS = 3.0
 # consumer more than this many strikes behind has no use for the old ones.
 MAX_QUEUED_WINDOWS = 16
 
+#: How much audio the input may be believed to hand over at once. PortAudio's
+#: reported latency is what everything downstream scales its tolerances by, so
+#: a device reporting a silly number must not be able to make the clock loop
+#: blind: at 150 ms the gap filter is already 600 ms wide, which is past
+#: anything quantisation can produce and still well inside the pauses it
+#: exists to reject. The player's own Mac measured about 100 ms, so this is
+#: headroom over the worst thing seen rather than a fitted bound.
+MAX_DELIVERY_MS = 150.0
+
+
+def _latency_ms(stream) -> float:
+    """How much audio this stream hands over at once, in milliseconds.
+
+    PortAudio reports the latency it negotiated, which is the time between a
+    sample being captured and the callback being able to see it -- and
+    therefore an upper bound on how much arrives in one go. A duplex stream
+    reports a pair; this one is input only, but the attribute is shared.
+
+    Never raises and never returns something unusable: this is read while a
+    stream is coming up, and a tolerance derived from it is better slightly
+    wide than absent.
+    """
+    try:
+        value = stream.latency
+    except Exception:
+        return 0.0
+    if isinstance(value, (tuple, list)):
+        value = value[0] if value else 0.0
+    try:
+        ms = float(value) * 1000.0
+    except (TypeError, ValueError):
+        return 0.0
+    # One rule, not two: anything positive is capped and anything else is
+    # no reading at all. A second "silly enough to ignore entirely" bound
+    # would be two answers to one question, and NaN fails this comparison
+    # without needing one of its own.
+    if not 0.0 < ms:
+        return 0.0
+    return min(ms, MAX_DELIVERY_MS)
+
 
 @dataclass
 class TimestampedNote:
@@ -487,6 +527,13 @@ class AudioCapture:
         # one bias for another, so the split has to be readable.
         self.stamps_corrected = 0
         self.stamps_uncorrected = 0
+        #: What the input stream was asked to negotiate, what it really
+        #: opened with, and how much audio it hands over at once. Set by
+        #: `_open_stream`; named here so a capture that was never started
+        #: still answers the run log.
+        self.latency_asked = ""
+        self.latency_used = ""
+        self.delivery_ms = 0.0
         self.busy = False
 
     def _audio_callback(self, indata: np.ndarray, frames: int, time_info, status):
@@ -772,15 +819,60 @@ class AudioCapture:
                 break
 
         # Sample counter restarts with the stream, so timestamps do too
-        self._stream = sd.InputStream(
-            device=ac.device_index,
-            channels=channels,
-            samplerate=sample_rate,
-            blocksize=ac.hop_size,
-            dtype="float32",
-            callback=self._audio_callback,
-        )
-        self._stream.start()
+        self._open_stream(ac.device_index, channels, sample_rate,
+                          ac.hop_size, str(ac.input_latency or "low"))
+
+    def _open_stream(self, device, channels: int, sample_rate: int,
+                     block: int, latency: str) -> None:
+        """Open and start the input stream, asking for a latency.
+
+        The app has always asked for a block size and never for a latency,
+        so PortAudio's own default decided -- and on CoreAudio that handed
+        over about nine blocks at a time. See `AudioConfig.input_latency`
+        for the two counts that measured it.
+
+        A device that will not open at the asked-for latency is opened at
+        its own and the reason is RECORDED rather than raised: a stream
+        that does not open is a song with no input at all, which is a far
+        worse answer than one with a bigger buffer. `latency_used` is what
+        the run log prints, because a request is not an outcome -- the same
+        rule `output.describe()` already follows for the mixer.
+        """
+        self.latency_asked = latency
+        self.latency_used = latency
+        self.delivery_ms = block * 1000.0 / sample_rate
+        for attempt in (latency, None):
+            try:
+                stream = sd.InputStream(
+                    device=device,
+                    channels=channels,
+                    samplerate=sample_rate,
+                    blocksize=block,
+                    dtype="float32",
+                    callback=self._audio_callback,
+                    **({} if attempt is None else {"latency": attempt}),
+                )
+                stream.start()
+            except Exception:
+                # A constructor that succeeded and a start() that did not
+                # leaves the device held, and the retry would then fail for
+                # being busy rather than for the latency.
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                if attempt is None:
+                    raise
+                self.latency_used = f"device default ({latency} was refused)"
+                continue
+            self._stream = stream
+            # What PortAudio really negotiated, which is the only honest
+            # answer about how much audio arrives at once: the block this
+            # app asks for is what the CALLBACK gets, and several of them
+            # can be handed over back to back. Floored by the block, since
+            # nothing can be delivered in less than one.
+            self.delivery_ms = max(self.delivery_ms, _latency_ms(stream))
+            return
 
     def describe_device(self) -> str:
         """The input actually in use, as the run log has to name it.
