@@ -11443,20 +11443,25 @@ class PlayingScreen:
         if not lines:
             lines.append("nothing measured and nothing corrected yet")
         if rates:
+            # In SONG order, so the Nth figure is the Nth gap and the panel
+            # agrees with the run log's own mp3_sync_sections line -- a reader
+            # who finds a +11 % in it can then say where it is.
+            #
             # Listed only while there are few of them. A measured map carries
-            # 40 to 150 points, so one entry per gap is 149 figures across a
+            # 40 to 150 points, so one entry per gap is 148 figures across a
             # line that is centred when it overflows -- which cuts BOTH ends,
             # the fault the footer, the sync panel and the completion overlay
             # have each been fixed for once already. Past that, the range is
             # what a reader can act on: a song whose sections run -0.5 % to
             # +0.5 % is a band breathing, and one with a +11 % in it has a
-            # point in the wrong place.
-            spans = sorted((1 / rate - 1) * 100.0 for rate in rates)
+            # point in the wrong place. Only the range is sorted; the figures
+            # themselves never are.
+            spans = [(1 / rate - 1) * 100.0 for rate in rates]
             lines.append(
                 f"{len(rates)} section(s): "
                 + ("  ".join(f"{v:+.2f} %" for v in spans)
                    if len(spans) <= MAX_SECTIONS_SHOWN
-                   else f"{spans[0]:+.2f} % to {spans[-1]:+.2f} %"))
+                   else f"{min(spans):+.2f} % to {max(spans):+.2f} %"))
         if fixes and not points and len(fixes) < 2:
             # With no map underneath, one correction is a constant and
             # nothing more -- the old "1 of 2" case, and still true there.

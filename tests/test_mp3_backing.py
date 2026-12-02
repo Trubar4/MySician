@@ -1747,6 +1747,20 @@ class TestTheRecordingsOwnSpeed:
         line, = [l for l in screen._sync_lines if "section(s)" in l]
         assert "2 section(s)" in line and line.count("%") == 2
 
+    def test_and_they_are_listed_in_SONG_order(self, tmp_path, monkeypatch):
+        """The Nth figure has to be the Nth gap, or a reader who finds a
+        +11 % in it cannot say where it is -- and the run log's own
+        mp3_sync_sections line is chronological, so sorting them here would
+        be two readers of one answer disagreeing about the order."""
+        screen = self._screen(tmp_path, monkeypatch)
+        screen._config.set_mp3_anchors_for(
+            "song", [(0.0, 0.0), (60_000.0, 600.0), (120_000.0, -600.0)])
+        screen._describe_sync()
+        line, = [l for l in screen._sync_lines if "section(s)" in l]
+        first, second = line.split(": ")[1].split("  ")
+        assert first.startswith("+") and second.startswith("-"), (
+            f"the sections are not in song order: {line}")
+
     def test_and_re_measuring_drops_them(self, tmp_path, monkeypatch):
         """A correction describes a residual of the map it was set against,
         and a new measurement may not carry the same bias -- the argument

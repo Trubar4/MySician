@@ -10928,13 +10928,13 @@ the completion overlay have each been fixed for exactly that once already.
   is how Godsmack's staircase and Reckless's bar 0 were both read off a log.
 - **Eight is where a line still fits and is not fitted beyond that.** Anything from a handful to a dozen would do; what matters is that
   the two ends survive, which a centred overflow does not allow at any count.
-
-**And it sorts the figures, which costs the one thing the small case is for and is NOT fixed.** `sorted()` is there to take the first and
-last for the range, and it is applied to the listed case as well -- so the Nth figure is no longer the Nth gap, and a reader who finds a
-`+11 %` in it cannot say WHERE. The run log's own `mp3_sync_sections` line is still chronological, so the two readers of one answer now
-disagree about the order: the log is the one that was ever read positionally (*"`+11.11 %` appears four times in that log"* is a diagnosis
-in this file), so nothing on record is wrong because of it. Sorting only for the range is one line, and it is named here rather than left
-to be rediscovered.
+- **And only the RANGE is sorted.** The first version sorted the figures and then took the two ends of that -- which costs the small case the
+  one thing it is for: the Nth figure stopped being the Nth gap, so a reader who found a `+11 %` in it could not say WHERE. The run log's own
+  `mp3_sync_sections` line is chronological and is the one that has ever been read positionally (*"`+11.11 %` appears four times in that log"*
+  is a diagnosis in this file), so sorting here made two readers of one answer disagree about the order. The figures are in song order and
+  `min`/`max` answer the range, which is the same two numbers by a route that does not reorder anything.
+- **The test asserts the ORDER and nothing about the wording**: a map whose first section runs fast and whose second runs slow has to print
+  `+` before `-`, which is exactly what sorting reverses. It fails on the sorted version, which is the only thing that makes it worth having.
 
 ## Somebody's Playing Does Not Belong In A Repository
 
