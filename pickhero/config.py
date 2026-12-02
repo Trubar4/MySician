@@ -61,6 +61,21 @@ class StringCalibration:
 class AudioConfig:
     """Audio capture and detection settings."""
     device_index: int | None = None  # None = system default
+    #: Which audio OUTPUT the mixer opens, in SDL's own spelling, or "" for
+    #: the system default. A NAME and not an index, because that is what
+    #: `pygame.mixer.init(devicename=...)` takes and an index is not stable
+    #: across a reboot or a device being unplugged.
+    #:
+    #: *"Ueber Focusrite kommt kein MP3 mehr auf dem Mac. Mit D habe ich das
+    #: richtige Interface ausgewaehlt."* -- `D` is the INPUT, and until now
+    #: there was no answer at all for the other half: SDL took the system
+    #: default at the first `mixer.init()` and the whole session played to it.
+    #:
+    #: It lives in the audio block, so `song_settings()` leaves it where it
+    #: is: a device name describes one machine's interface, and carrying it
+    #: to the other laptop would silence that one while looking like a
+    #: settings problem.
+    output_device: str = ""
     sample_rate: int = 44100
     buf_size: int = 4096
     hop_size: int = 512
@@ -81,7 +96,36 @@ class AudioConfig:
     # in its safe range, so there is no optimum to hunt for -- only a
     # ceiling to stay under, and that ceiling moves with the interface.
     auto_gate: bool = True
+    #: Set only by the settings screen. X and C used to write `auto_gate`
+    #: straight into the file, so a stored False cannot say whether anybody
+    #: chose it -- see the repair in `Config.load` and `_take_gate_by_hand`.
+    auto_gate_repaired: bool = False
     yin_tolerance: float = 0.15  # YIN dip threshold, NOT the confidence filter
+    #: What PortAudio is asked to negotiate for the INPUT stream: "low" or
+    #: "high". The app has always asked for 512-sample blocks and never said
+    #: anything about the latency, so sounddevice's default -- "high" --
+    #: decided, and on CoreAudio that is not a small number: measured on the
+    #: player's Mac the ring advanced in about **100 ms bursts, ten a
+    #: second** (1367 frames rejected by the clock loop's gap filter over
+    #: 137 s, and `worst_note_backlog 9`, which is nine hops delivered at
+    #: once). Two independent counts, one answer.
+    #:
+    #: 512 samples at 44.1 kHz is 11.6 ms, so the app was asking for one
+    #: thing and being handed nine. What that costs is NOT the stamp -- a
+    #: strike is stamped from the ring's own sample counter and is exact
+    #: whenever it arrives -- it is everything the MAIN thread reads about
+    #: audio time between frames, and both of the clock loop's slack
+    #: constants were fitted against an 11.6 ms block (see
+    #: AUDIO_CLOCK_SLACK_MS). The same run reported `audio_clock_ratio
+    #: 11.5813`, which is not a reading of anything.
+    #:
+    #: "low" by default because it is a no-op where the blocks are already
+    #: small -- the player's Windows laptop reads `audio_clock_ratio 1.0009`
+    #: -- and the fix where they are not. What it risks is dropped buffers,
+    #: which every run log counts, and the device may refuse it: a stream
+    #: that will not open at the asked-for latency is opened at the device's
+    #: own and SAYS so rather than failing.
+    input_latency: str = "low"
 
 
 @dataclass
@@ -140,7 +184,22 @@ class Config:
     # setting rather than screen state, because the player looked for it in
     # the settings screen -- which is the right place for anything set once
     # and then living on invisibly.
-    chord_view: bool = False
+    #: The chord ladder: 0 nothing, 1 the blocks that say which notes are
+    #: one grip, 2 the grip cards as well. It was a bool while the blocks
+    #: could not be switched off, so a stored one migrates below.
+    chord_view: int = 1
+    # Which engine builds the stretched copy of a recording for the practice
+    # speed. "wsola" is the app's own and is always there; "signalsmith" is
+    # the python-stretch wheel. Measured with the project's own instrument,
+    # neither wins on pitch, time or length by more than the measurement's
+    # own precision, and WSOLA builds 1.6x faster -- so this exists for the
+    # EAR, the default stays WSOLA, and the two smear differently rather
+    # than one being better. It is a setting rather than a replacement for
+    # that reason -- and it lives on the
+    # MACHINE rather than travelling with a song, which is also what makes
+    # an A/B possible: the two laptops can sit on different engines while
+    # being compared. See audio/timestretch.py.
+    stretch_engine: str = "wsola"
     # Which of the three ways of drawing a song opens first: "standard"
     # (the scrolling board), "hybrid" (two rows that hold still while the
     # playhead moves) or "tab" (the engraved page). A setting rather than
@@ -208,10 +267,14 @@ class Config:
     song_songsterr: dict = field(default_factory=dict)
     # {song key: "auto" | "songsterr" | "listen" | "hand"}. WHICH measurement
     # this song's sync comes from, decided by the player and not by the app.
-    # "auto" listens and falls back to the bar map; the other three do one
-    # thing and say so. The default is auto only because a song nobody has
-    # decided about has to do something.
+    # "auto" takes Songsterr's bar map and falls back to the listening when
+    # the map does not fit this recording; the other three do one thing and
+    # say so. The default is auto only because a song nobody has decided
+    # about has to do something.
     song_sync_source: dict = field(default_factory=dict)
+    #: Set once on load, when every stored "songsterr" was turned back into
+    #: "auto". See the repair in `load`.
+    sync_source_repaired: bool = False
     # Where the player lined the recording up, per song, as
     # [[song ms, offset ms], ...]. A LIST because two points are a straight
     # line and a band that played without a click does not follow one:
@@ -219,12 +282,51 @@ class Config:
     # and back to -260 ms, so the best straight line corrects by nothing at
     # all and leaves 1.07 s standing in the middle.
     song_mp3_anchors: dict = field(default_factory=dict)
+    # {song key: [[song ms, extra ms], ...]} -- what the player corrected BY
+    # EAR, as a second layer on top of the measured anchors above. Not points
+    # in the same list: dropped in there, one correction only removes the
+    # measured points it CONTRADICTS, and a measured point five seconds away
+    # differing by 350 ms implies 7 %, under the clamp -- so it survives and
+    # pulls the correction back to the map's value within five seconds. See
+    # `SyncMap.correction_at`. Dropped when the map is measured again, the
+    # same rule the nudge follows: a correction for a bias in the OLD map
+    # cannot be assumed to hold for a new one.
+    song_mp3_corrections: dict = field(default_factory=dict)
+    # {song key: True} when this song's anchors were MADE -- read off
+    # Songsterr's per-bar map -- rather than FOUND by listening. The only
+    # thing it decides is how far one segment of the map may bend: a
+    # searched map can match the wrong chorus and a step in it is a fault,
+    # a made one is a timestamp per bar and a step in it is music. See
+    # `syncmap.MADE_MIN_RATE`. Written by the same setter as the anchors,
+    # so the two can never describe different measurements.
+    song_mp3_made: dict = field(default_factory=dict)
+    # {song key: "listen" | "songsterr" | "downbeats"} -- WHICH measurement
+    # produced this song's anchors. `song_mp3_made` says how far a segment
+    # may bend and both per-bar maps answer it the same way; this says which
+    # of the two it was, and they are not interchangeable: measured against
+    # Songsterr's own 149-point map, the tracked downbeats land 12.5 ms away
+    # and Songsterr's own points 80 to 92. Two logs reading `made` can
+    # therefore be seven times apart and nothing else could say which.
+    song_mp3_from: dict = field(default_factory=dict)
     # Semitones this song is PLAYED away from how it is written, per song.
     # A tab in Drop C played on a Drop D guitar is +2: the same fret numbers,
     # a tone higher. The frets never move, so the picture is untouched -- what
     # moves is the pitch the app expects to hear and the pitch of the
     # recording. Bounded to the tunings that are actually reachable this way.
     song_transpose: dict = field(default_factory=dict)
+    # Two tracks of one file played as one part, per song: a list of track
+    # indices, most important first. A lead guitar that sits out the verses
+    # is a track with holes in it; the rhythm guitar fills them, bar by bar.
+    # See `tabs/merge.py` for why the unit is a bar and not a note.
+    song_track_merges: dict = field(default_factory=dict)
+    # Whether this song still counts as NEW, where the player has said so by
+    # hand. An entry is an OVERRIDE, not a record: a song with no entry is
+    # new exactly while it has never been played. See `is_new`.
+    song_new: dict = field(default_factory=dict)
+    # Songs the player has asked for the easier reading of: the same tab with
+    # its octave doublings left out. See `tabs/simplify.py` for what that
+    # costs and what it deliberately does not touch.
+    song_simplify: dict = field(default_factory=dict)
     wait_mode: bool = False
     sort_mode: str = "name_asc"
     # Song keys the player has starred. A list rather than a set because it
@@ -243,11 +345,10 @@ class Config:
         """Drop every setting held against one song. Returns what it dropped.
 
         **Found rather than listed.** Every per-song setting in this class is
-        a dict named `song_something`, and there are nine of them -- speed,
-        recording, offset, rate, Songsterr id, sync source, anchors,
-        transpose, backing offset. A hand-written list here would be correct
-        on the day it was written and quietly wrong the first time a tenth
-        was added, leaving a deleted song's settings to land on the next song
+        a dict named `song_something` -- speed, recording, offset, rate,
+        Songsterr id, sync source, anchors, transpose, backing offset, track
+        merge. A hand-written list here would be correct on the day it was
+        written and quietly wrong the first time another was added, leaving a deleted song's settings to land on the next song
         that happens to take its name. So the fields are walked.
 
         The practice history is NOT touched. It lives in its own files
@@ -294,6 +395,102 @@ class Config:
             self.favourites[self.favourites.index(old_key)] = new_key
             moved.append("favourites")
         return moved
+
+    def is_new(self, song_key: str, played: bool) -> bool:
+        """Is this song still one the player has not started?
+
+        *"Alle Songs, die ich noch nie gespielt habe, sollen ein Neu haben.
+        Es geht nur weg, wenn ich es von Hand entferne."*
+
+        Both halves of that, and they pull against each other: it has to be
+        true of every never-played song WITHOUT anyone having marked them,
+        and it must survive the song being played. So an entry here is an
+        OVERRIDE and its absence is a question -- new exactly while nothing
+        has been played. A song is pinned (`pin_new`) the moment it is
+        opened, which is before it can gain an attempt, so playing it never
+        takes the mark away.
+
+        `played` is asked of the caller rather than looked up: the practice
+        record lives in `progress.py` and this module knows nothing about
+        it, which is what keeps the settings readable without it.
+        """
+        stored = self.song_new.get(song_key)
+        if stored is not None:
+            return bool(stored)
+        return not played
+
+    def set_new(self, song_key: str, new: bool) -> None:
+        """Mark this song new, or take the mark off. By hand only.
+
+        Stored either way and unconditionally, including a value that
+        agrees with what would have been derived: an entry that was left
+        out because it agreed today is an entry that silently stops
+        agreeing the first time the song is played, which is the one thing
+        this must not do.
+        """
+        if not song_key:
+            return
+        self.song_new[song_key] = bool(new)
+
+    def pin_new(self, song_key: str, played: bool) -> bool:
+        """Freeze a new song's mark before it can be played. True if it wrote.
+
+        Only ever writes True, and only for a song that IS new and has no
+        entry. "Not new" needs no pin: a song that has been played can never
+        become unplayed, so the derivation will go on answering the same
+        thing for ever -- and writing it would put an entry beside every
+        song in the folder to say what was already known.
+        """
+        if not song_key or song_key in self.song_new:
+            return False
+        if played:
+            return False
+        self.song_new[song_key] = True
+        return True
+
+    def simplify_for(self, song_key: str) -> bool:
+        """Is this song being played in its easier reading?"""
+        return bool(self.song_simplify.get(song_key)) if song_key else False
+
+    def set_simplify_for(self, song_key: str, simple: bool) -> None:
+        """Ask for the easier reading, or go back to what was written.
+
+        The full song is the default and is never written down: an entry
+        saying "as written" says nothing, and would travel to the other
+        laptop to say it again.
+        """
+        if not song_key:
+            return
+        if simple:
+            self.song_simplify[song_key] = True
+        else:
+            self.song_simplify.pop(song_key, None)
+
+    def track_merge_for(self, song_key: str) -> list:
+        """The tracks this song is played as, most important first.
+
+        Empty means the ordinary single-track song, which is nearly every
+        song -- so a merge is never written for one (an entry saying "no
+        merge" is a setting that would then travel to the other machine and
+        say nothing).
+        """
+        if not song_key:
+            return []
+        stored = self.song_track_merges.get(song_key) or []
+        try:
+            return [int(i) for i in stored]
+        except (TypeError, ValueError):
+            return []
+
+    def set_track_merge_for(self, song_key: str, tracks) -> None:
+        """Remember a merge, or forget it when fewer than two tracks are given."""
+        if not song_key:
+            return
+        chosen = [int(i) for i in (tracks or [])]
+        if len(chosen) < 2:
+            self.song_track_merges.pop(song_key, None)
+        else:
+            self.song_track_merges[song_key] = chosen
 
     def set_favourite(self, song_key: str, favourite: bool) -> None:
         """Star a song, or take the star off. Idempotent either way."""
@@ -405,7 +602,10 @@ class Config:
         return str(beside) if name and beside.exists() else stored
 
     #: What Ctrl+S does, in the order the settings screen walks them.
-    SYNC_SOURCES = ("auto", "listen", "songsterr", "hand")
+    #: "downbeats" is deliberately NOT part of "auto": it is 40-75 s of
+    #: tracking plus a one-off 3.2 MB download of non-commercial weights, and
+    #: "auto" runs by itself when a song opens.
+    SYNC_SOURCES = ("auto", "listen", "songsterr", "downbeats", "hand")
 
     def sync_source_for(self, song_key: str) -> str:
         """Which measurement this song's sync comes from."""
@@ -469,9 +669,32 @@ class Config:
                 continue
         return sorted(points)
 
+    def mp3_map_is_made(self, song_key: str) -> bool:
+        """Whether this song's anchors came from a per-bar map."""
+        return bool(song_key) and bool(self.song_mp3_made.get(song_key))
+
+    def mp3_map_from(self, song_key: str) -> str:
+        """Which measurement produced this song's anchors, or "" if unknown.
+
+        Empty for every map stored before this was written down, which is
+        most of them -- so a reader has to say "unknown" rather than guess
+        from `made`, since both per-bar maps set that.
+        """
+        return str(self.song_mp3_from.get(song_key, "") or "")
+
     def set_mp3_anchors_for(self, song_key: str,
-                            points: list[tuple[float, float]]) -> None:
-        """Store them, or forget the song when there are none left."""
+                            points: list[tuple[float, float]],
+                            made: bool = False,
+                            source: str = "") -> None:
+        """Store them, or forget the song when there are none left.
+
+        `made` travels with the points through this one setter rather than
+        beside them, because where a map came from is a property OF that
+        map: set apart, a re-measurement that fell back to the listening
+        would leave the old answer standing and bend the new map three
+        times as far as it should. Any correction set by ear goes with
+        them too: see below.
+        """
         if not song_key:
             return
         if points:
@@ -479,6 +702,54 @@ class Config:
                 [float(a), float(b)] for a, b in sorted(points)]
         else:
             self.song_mp3_anchors.pop(song_key, None)
+        if points and made:
+            self.song_mp3_made[song_key] = True
+        else:
+            self.song_mp3_made.pop(song_key, None)
+        # Through the same setter and for the same reason: which measurement
+        # a map came from is a property OF that map, and set apart it would
+        # outlive the points it describes.
+        if points and source:
+            self.song_mp3_from[song_key] = str(source)
+        else:
+            self.song_mp3_from.pop(song_key, None)
+        # A correction describes a residual of the map that was there when
+        # it was set, so a NEW map invalidates it -- the same argument the
+        # nudge already loses on this path, and for the same reason: the
+        # new measurement may not carry the same bias, and carrying one over
+        # assumes an answer nobody has. Dropping it HERE rather than at each
+        # caller is what makes `Ctrl+S`, `Ctrl+Shift+S` and picking another
+        # recording do it for free: all three go through this setter.
+        self.song_mp3_corrections.pop(song_key, None)
+
+    def mp3_corrections_for(self, song_key: str
+                            ) -> list[tuple[float, float]]:
+        """What the player corrected by ear, as (song ms, extra ms).
+
+        Its own dict rather than a third element on each anchor, because the
+        anchor format is read by `SyncMap`, the sidecar, the merge and a
+        settings file written months ago, and a pair is what all of them
+        expect.
+        """
+        if not song_key:
+            return []
+        out = []
+        for entry in self.song_mp3_corrections.get(song_key) or []:
+            try:
+                out.append((float(entry[0]), float(entry[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        return sorted(out)
+
+    def set_mp3_corrections_for(self, song_key: str,
+                                points: list[tuple[float, float]]) -> None:
+        if not song_key:
+            return
+        if points:
+            self.song_mp3_corrections[song_key] = [
+                [float(a), float(b)] for a, b in sorted(points)]
+        else:
+            self.song_mp3_corrections.pop(song_key, None)
 
     def transpose_for(self, song_key: str) -> int:
         """How far this song is played from how it is written, in semitones."""
@@ -574,6 +845,24 @@ class Config:
             # most of the picks in an arpeggio -- see AudioConfig.
             if audio_data.get("onset_threshold") == 0.3:
                 audio_data["onset_threshold"] = 0.05
+            # Repair, once: a song nobody had decided about had its sync
+            # source REWRITTEN to "songsterr" the first time it was opened,
+            # so most stored values are the app's choice and not the
+            # player's -- and "songsterr" never falls back, by design. On
+            # Eva Under Fire the bar map agrees with 2 of 24 windows and the
+            # listening with 23, so that song stored nothing at all and the
+            # measurement that reads it was never asked.
+            #
+            # Safe because "auto" now tries the SAME map first: the only
+            # thing this gives back is the fallback. The flag makes it
+            # happen exactly once, so a deliberate Songsterr-only from
+            # Alt+S stays.
+            if not data.get("sync_source_repaired"):
+                sources = data.get("song_sync_source")
+                if isinstance(sources, dict):
+                    data["song_sync_source"] = {
+                        k: v for k, v in sources.items() if v != "songsterr"}
+            data["sync_source_repaired"] = True
             # Repair: auto-sync used to be unbounded and could measure against
             # the wrong note in a repeating riff, walking the offset out to
             # values no real latency can explain. Anything past a plausible
@@ -588,6 +877,20 @@ class Config:
             if gate is not None:
                 audio_data["noise_gate_db"] = max(MIN_GATE_DB,
                                                   min(MAX_GATE_DB, gate))
+            # Repair, once: X and C used to write `auto_gate = False` into
+            # this file, so one press turned the automatic off across every
+            # song from then on with nothing but "(X/C)" in the HUD to say
+            # so. The player's own file had it off for weeks and his gate
+            # ended up 15 dB above where the room puts it, discarding 24 % of
+            # the audio. A stored False can therefore not say whether anybody
+            # chose it -- the same argument as the stored gate above the
+            # ceiling, which was also only reachable through a bug. The flag
+            # makes it happen exactly once, so a deliberate off from the
+            # settings screen stays off.
+            if (audio_data.get("auto_gate") is False
+                    and not audio_data.get("auto_gate_repaired")):
+                audio_data["auto_gate"] = True
+            audio_data["auto_gate_repaired"] = True
             # The fret filter never survives a restart. It removes notes from
             # the song silently -- not drawn, not scored, not even counted as
             # missed -- so a limit left on from a previous session shows a
@@ -603,6 +906,18 @@ class Config:
             # setting outlived it in anyone's saved file, and an unknown key
             # here would throw the whole config away.
             data.pop("palm_mute_credit", None)
+            # Migration: the chord view was a bool while the blocks were
+            # always drawn, so True meant "the cards as well" and False
+            # meant the blocks alone -- the MIDDLE rung of the ladder it is
+            # now, never the bottom one.
+            # A value this build does not know -- an engine that was
+            # removed, or a settings file hand-edited -- is the default
+            # rather than a crash on the first tempo key.
+            from pickhero.audio.timestretch import ENGINES
+            if data.get("stretch_engine") not in ENGINES:
+                data.pop("stretch_engine", None)
+            if isinstance(data.get("chord_view"), bool):
+                data["chord_view"] = 2 if data["chord_view"] else 1
             return cls(
                 audio=AudioConfig(**audio_data),
                 display=DisplayConfig(**display_data),

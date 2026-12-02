@@ -6,6 +6,7 @@ hit/close/miss feedback. No pygame dependency — pure logic.
 
 from __future__ import annotations
 
+import bisect
 import math
 import statistics
 from collections import defaultdict
@@ -93,6 +94,39 @@ BEND_MIN_SAMPLES = 4
 # How long after a bend note ends before its verdict is settled, so the last
 # frames of the note have arrived.
 BEND_VERDICT_DELAY_MS = 120.0
+# A strike whose pitch is the exact COMMON PERIOD of the notes written around
+# it. On a figure alternating two notes a perfect fourth apart -- B3 on the D
+# string and E4 on the G string, which is the whole of Carol Of The Bells --
+# monophonic YIN locks onto the period both share and reports E2: B3 is its
+# third harmonic and E4 its fourth. That reading is not a wrong note, it is
+# the missing fundamental of the pair, and the written note really is
+# sounding; but 19 semitones is not a whole number of octaves, so the octave
+# equivalence the matcher already grants misses it entirely. Measured on that
+# song: 185 of 338 misses were one written note, and 97 confident strikes
+# reported E2.
+#
+# The intervals are 1/k of the written pitch for k = 2..6. The halves and
+# quarters (12 and 24) octave equivalence already grants; what is new is the
+# ODD divisions -- 19, 28 and 31 semitones -- and 1/3 is the one that fires.
+COMMON_PERIOD_DIVISORS = (2, 3, 4, 5, 6)
+# How many of the written notes around the strike must share that period
+# before it is credited. TWO, and that is the whole safety argument: one
+# mis-struck string cannot be an exact sub-multiple of two different written
+# pitches at once, where a missing fundamental is that by definition.
+#
+# Measured in both directions on the player's own instrument, same 84 notes
+# of the same passage (tools/check_common_period.py):
+#
+#   played right, one fret off     green before    with the rule
+#   correct take                     36 / 84         55 / 84
+#   the same bars played a fret up   26 / 84         26 / 84   -- not one
+#
+# Two things had to be exact rather than tolerant, and the error take is what
+# says so. The wrong fret produced C3 on 44 strikes, which is one semitone
+# from B2 -- half of the written B3 -- so a +-1 semitone tolerance credits 46
+# of them and the rule becomes worthless. And requiring ONE partner instead of
+# two lets a single stray reading through (+1 on the error take).
+COMMON_PERIOD_PARTNERS = 2
 # How long a pitch reading is kept. Long enough for the longest note anyone
 # writes a bend across, short enough that the list stays small.
 CONTOUR_KEEP_MS = 6000.0
@@ -149,6 +183,22 @@ class MatchType(Enum):
     HIT = "hit"
     CLOSE = "close"
     MISS = "miss"
+
+
+#: How good a verdict is, for the one comparison that needs an order: which
+#: of two verdicts for the same note is the better one. PENDING is below MISS
+#: because it is not a verdict at all -- a note nobody has judged must never
+#: win over one that was played.
+_VERDICT_RANK = {
+    MatchType.PENDING: 0,
+    MatchType.MISS: 1,
+    MatchType.CLOSE: 2,
+    MatchType.HIT: 3,
+}
+
+
+def _rank(state: MatchType) -> int:
+    return _VERDICT_RANK.get(state, 0)
 
 
 @dataclass
@@ -221,6 +271,7 @@ class NoteMatcher:
         chord_verifier: ChordVerifier | None = None,
         bend_check: bool = True,
         subharmonic_rescue: bool = True,
+        common_period: bool = True,
     ):
         self._timeline = timeline
         self._timing_window_ms = timing_window_ms
@@ -241,9 +292,21 @@ class NoteMatcher:
         # present on both sides -- comparing it against no verifier at all
         # measures the chord verdicts instead, and did on the first attempt.
         self.subharmonic_rescue = subharmonic_rescue
+        # How many notes were credited because the strike carried their
+        # common period. Written only, like strike_trace -- nothing in the
+        # matcher reads it back.
+        self.notes_from_common_period = 0
+        # Off only in the control runs of tools/check_common_period.py and
+        # tools/check_subharmonic_rescue.py. See COMMON_PERIOD_DIVISORS.
+        self.common_period = common_period
 
         # State per note event, keyed by (timestamp_ms, string)
         self._note_states: dict[tuple[float, int], MatchType] = {}
+        # The verdict a note is not allowed to fall BELOW, and what that
+        # verdict rested on. Only the pause rewind puts anything in here --
+        # see `forget_from(floor_until_ms=...)`.
+        self._verdict_floor: dict[tuple[float, int],
+                                  tuple[MatchType, bool, str]] = {}
 
         # Statistics
         self.hits = 0
@@ -253,6 +316,21 @@ class NoteMatcher:
         self._credit_proved: dict[tuple[float, int], bool] = {}
         self.close = 0
         self.misses = 0
+
+        # Why a verdict may not be worth what it says -- see `unreliable`.
+        # Empty for a note whose verdict rests on evidence about that note.
+        self._unreliable: dict[tuple[float, int], str] = {}
+        # Strikes that arrived carrying nothing a pitch could be read from,
+        # in the order they arrived. This is a SECOND structure rather than a
+        # read of `strike_trace`, which says of itself that nothing reads it
+        # back -- a promise worth more than the few bytes saved.
+        self._unreadable_strikes: list[float] = []
+
+        # Bumped whenever verdicts are thrown away, so a display that keeps
+        # its own picture of them knows to build it again. A count of judged
+        # notes cannot say it: replaying one passage can put the total back
+        # where it was within a frame.
+        self.verdict_epoch = 0
 
         # Signed timing error of each strike vs the nearest pitch-matching
         # tab note (positive = detected late). Used for latency calibration.
@@ -445,8 +523,14 @@ class NoteMatcher:
     def _undo_match(self, event: NoteEvent, match_type: MatchType) -> None:
         """Reverse the counters a previous _record_match applied."""
         if match_type in (MatchType.HIT, MatchType.CLOSE):
-            if self._credit_proved.pop(self._note_key(event), True):
+            key = self._note_key(event)
+            # Read before the caller clears it -- which is why forget_from
+            # undoes the match before it pops _unreliable.
+            why = self._unreliable.get(key, "strum")
+            if self._credit_proved.pop(key, True):
                 self.notes_proved -= 1
+            elif why == "common_period":
+                self.notes_from_common_period -= 1
             else:
                 self.notes_by_strum -= 1
         if match_type == MatchType.HIT:
@@ -468,7 +552,8 @@ class NoteMatcher:
         self._record_match(event, match_type)
 
     def _record_match(self, event: NoteEvent, match_type: MatchType,
-                      proved: bool = True) -> None:
+                      proved: bool = True,
+                      credit: str = "strum") -> None:
         """Record a match for a note, updating stats and measure stats.
 
         `proved` says what the credit rests on. A note whose own written pitch
@@ -483,13 +568,32 @@ class NoteMatcher:
         mixes them cannot answer "was I really that good", which is the
         question a six-string chord scoring 94 % raises.
         """
+        key = self._note_key(event)
+        floored = self._verdict_floor.get(key)
+        if floored is not None and _rank(floored[0]) > _rank(match_type):
+            # A note replayed after a pause may only ever get BETTER. The
+            # player's rule, and it is why the rewind is safe to do on every
+            # pause: coming back in sloppily cannot cost three notes that
+            # were already right.
+            match_type, proved, credit = floored
         self._set_state(event, match_type)
+        self._unreliable.pop(key, None)
         if match_type in (MatchType.HIT, MatchType.CLOSE):
-            self._credit_proved[self._note_key(event)] = proved
+            self._credit_proved[key] = proved
             if proved:
                 self.notes_proved += 1
             else:
-                self.notes_by_strum += 1
+                # Green on something other than this string's own pitch.
+                # The player asked to see which of the two a colour rests on:
+                # *"was du eigentlich nicht beurteilen konntest"*. `credit`
+                # says WHICH, because a strum and a common period are
+                # different kinds of evidence and are fixed in different
+                # places.
+                if credit == "common_period":
+                    self.notes_from_common_period += 1
+                else:
+                    self.notes_by_strum += 1
+                self._unreliable[key] = credit
         if match_type == MatchType.HIT:
             self.hits += 1
             self._measure_stats[event.measure]["hits"] += 1
@@ -544,18 +648,64 @@ class NoteMatcher:
             if inherited is not None:
                 self._record_match(note, inherited, proved=False)
                 results.append(MatchResult(
-                    match_type=inherited,
+                    # What was RECORDED, which the verdict floor may have
+                    # raised: a note replayed after a pause keeps its better
+                    # verdict, and the colour on screen has to agree with it.
+                    match_type=self._get_state(note),
                     matched_events=[note],
                     semitone_distance=None,
                 ))
                 continue
             self._record_match(note, MatchType.MISS)
+            verdict = self._get_state(note)
+            if verdict is MatchType.MISS and self._struck_unreadably(
+                    note.timestamp_ms):
+                # Something WAS struck here and the detector could make
+                # nothing of it -- ringing neighbours leaving YIN no single
+                # period, or a subharmonic naming the chord in the room
+                # rather than the string. Red either way, because nothing
+                # confirmed the note; but it is not evidence about the
+                # playing, and the screen should not pretend it is.
+                self._unreliable[self._note_key(note)] = "unreadable"
             results.append(MatchResult(
-                match_type=MatchType.MISS,
+                match_type=verdict,
                 matched_events=[note],
                 semitone_distance=None,
             ))
         return results
+
+    def _struck_unreadably(self, note_ms: float) -> bool:
+        """Did an unreadable strike land inside this note's hit window."""
+        window = self._timing_window_ms
+        i = bisect.bisect_left(self._unreadable_strikes, note_ms - window)
+        return (i < len(self._unreadable_strikes)
+                and self._unreadable_strikes[i] <= note_ms + window)
+
+    def unreliable(self, event: NoteEvent) -> str | None:
+        """What this note's verdict does NOT rest on, or None if it is sound.
+
+        Two answers, and both are measured rather than guessed:
+
+        - ``"strum"`` -- credited green because a STRUM was heard, not this
+          string. Monophonic detection can never report a second chord tone,
+          so most of a six-string chord is credited this way; the chord
+          verifier polices it and can only convict a string whose partials
+          are not masked by a lower one.
+        - ``"common_period"`` -- credited green because the strike carried
+          the period this note SHARES with the one beside it, not this note's
+          own pitch. Exact arithmetic about the written note, and still not a
+          reading of the string.
+        - ``"unreadable"`` -- marked red with a strike sitting in its window
+          that carried no usable pitch at all.
+
+        **A third one the player asked for is deliberately absent.** "Too
+        quiet" cannot be told from "not played" at the level of one note: both
+        are silence where a strike should be. The run log says it for the RUN
+        (`level_under_gate_percent`, `level_loudest_db`), which is the only
+        place the evidence exists, and inventing it per note would be the
+        guess this project refuses everywhere else.
+        """
+        return self._unreliable.get(self._note_key(event))
 
     def _legato_credit(self, note: NoteEvent) -> MatchType | None:
         """The state a hammered, pulled or slid-into note inherits, if any.
@@ -570,6 +720,66 @@ class NoteMatcher:
             return None
         state = self._note_states.get(source_key)
         return state if state in (MatchType.HIT, MatchType.CLOSE) else None
+
+    def _common_period_credit(self, detected_midi: int,
+                              adjusted_ms: float) -> MatchResult | None:
+        """Credit a written note whose common period is what came back.
+
+        Two notes a fourth or a fifth apart share a period several octaves
+        below either of them, and a monophonic detector regularly reports that
+        period rather than the string just struck. The reading is then an
+        exact sub-multiple of BOTH written pitches -- which is the signature
+        and the safeguard in one: a single mis-fretted string cannot be an
+        exact sub-multiple of two different written pitches at once.
+
+        **The partners are the notes written there, whatever their verdict,
+        and only the credit needs one still pending.** The first version
+        looked for both among the PENDING notes and fired not once on the
+        song it was built for: the partner supplying the other harmonic is
+        the note that WAS heard -- B3 reads 26 % and the E4 beside it 92 % --
+        so by the time the E2 arrives its partner has been green for 160 ms.
+        A harmonic coincidence is a property of the music; the scoring state
+        has no business in it.
+
+        It credits ONE note, the nearest in time. The partners are
+        consecutive onsets, not a chord, so crediting both would credit a
+        pick that has not happened yet; where they really are a chord the
+        subharmonic strum rule already covers it.
+        """
+        if not self.common_period:
+            return None
+        sounding = [
+            n for n in self._timeline.get_active_notes_at_time(
+                adjusted_ms, self._timing_window_ms)
+            # A dead note sounds no pitch and so supplies no harmonic, and a
+            # note the fret filter hides is one the player was not asked to
+            # play.
+            if not n.dead and not self._is_filtered(n)
+        ]
+        partners: dict[int, list[NoteEvent]] = {}
+        for note in sounding:
+            for k in COMMON_PERIOD_DIVISORS:
+                # Exact at the semitone. A tolerance of even one semitone
+                # makes this credit a wrong fret -- see COMMON_PERIOD_PARTNERS.
+                if round(note.midi_note - 12.0 * math.log2(k)) == detected_midi:
+                    partners.setdefault(k, []).append(note)
+                    break
+        if len(partners) < COMMON_PERIOD_PARTNERS:
+            return None
+        waiting = [n for ns in partners.values() for n in ns
+                   if self._get_state(n) == MatchType.PENDING]
+        if not waiting:
+            return None
+        nearest = min(waiting, key=lambda n: abs(n.timestamp_ms - adjusted_ms))
+        # Not proved: the note's own pitch was never heard. What was heard is
+        # arithmetic about it, which is why it is counted and drained apart
+        # from the notes heard as themselves.
+        self._record_match(nearest, MatchType.HIT, proved=False,
+                           credit="common_period")
+        return MatchResult(
+            match_type=MatchType.HIT, matched_events=[nearest],
+            semitone_distance=None,
+        )
 
     def _dead_note_credit(self, adjusted_ms: float) -> MatchResult | None:
         """Credit a written dead note for a strike no pitch accounts for.
@@ -696,6 +906,7 @@ class NoteMatcher:
                     # the ringing neighbours left YIN no single period. Held
                     # for the audio window, which can still show the written
                     # pitch present.
+                    self._unreadable_strikes.append(adjusted_ms)
                     self._hold_for_rescue(adjusted_ms, ts_note.sample_pos)
                 if credit is not None:
                     results.append(credit)
@@ -745,8 +956,15 @@ class NoteMatcher:
                 # No written pitch explains this strike. A dead note might:
                 # damping the string still lets some pitch through, and which
                 # pitch that is says nothing about whether the mute was right.
-                dead_result = self._dead_note_credit(adjusted_ms)
-                if dead_result is not None:
+                # Before the dead note, which accepts ANY pitch and would
+                # otherwise swallow a reading this can account for exactly.
+                period = self._common_period_credit(
+                    detected_midi, adjusted_ms)
+                dead_result = (None if period is not None
+                               else self._dead_note_credit(adjusted_ms))
+                if period is not None:
+                    results.append(period)
+                elif dead_result is not None:
                     results.append(dead_result)
                 elif (self.subharmonic_rescue
                       and getattr(ts_note.note, "subharmonic", False)):
@@ -774,12 +992,16 @@ class NoteMatcher:
                     if credit is not None:
                         results.append(credit)
                     else:
+                        self._unreadable_strikes.append(adjusted_ms)
                         self._hold_for_rescue(adjusted_ms,
                                               ts_note.sample_pos)
+                done = period or dead_result
                 self._trace(ts_note, adjusted_ms, playback_ms,
-                            "dead" if dead_result is not None else "unmatched",
-                            dead_result.matched_events[0] if dead_result
-                            and dead_result.matched_events else None, best_dist)
+                            "common_period" if period is not None
+                            else "dead" if dead_result is not None
+                            else "unmatched",
+                            done.matched_events[0] if done
+                            and done.matched_events else None, best_dist)
                 # Too far off otherwise — ignore this detection, no penalty
                 continue
 
@@ -1549,17 +1771,106 @@ class NoteMatcher:
         weak_runs.sort(key=lambda x: x[2])
         return weak_runs
 
+    def forget_from(self, song_ms: float,
+                    floor_until_ms: float | None = None) -> None:
+        """Put every note at or after `song_ms` back to PENDING.
+
+        Seeking used to call `reset()`, which threw the WHOLE run away -- so
+        going back to hear how a passage was judged destroyed the very thing
+        being looked at, and practising four bars twice cost the other four
+        minutes. *"Sobald ich auf Play gehe, ueberschreibe ich die vorigen
+        Werte"*: only from here, and only when playing resumes.
+
+        What sits BEFORE the point is left exactly as it was, statistics
+        included -- `_undo_match` is what keeps the counters honest while the
+        states are cleared. The cost is named rather than hidden: a run that
+        replays a passage is no longer one run through the song, and its
+        percentage is the best of several attempts at the parts that were
+        repeated.
+
+        `floor_until_ms` marks a stretch the player is about to hear AGAIN
+        rather than for the first time -- the few onsets the pause rewind
+        gives back. Those notes go PENDING like the rest, so a new strike can
+        credit them, but their old verdict is remembered as a FLOOR: replayed
+        better the better verdict stands, replayed worse or not at all the old
+        one does. *"Bester gilt."*
+
+        It stops at that point rather than running to the end, because
+        nothing beyond it has been played in this pass -- and a floor that
+        reached further would quietly stop a drill from ever scoring a pass
+        worse than the one before it.
+        """
+        notes = self._timeline.get_notes_in_range(song_ms, float("inf"))
+        for note in notes:
+            key = self._note_key(note)
+            state = self._note_states.get(key)
+            # A floor from an earlier rewind describes verdicts this call is
+            # clearing, so it goes whatever happens; the new stretch asks for
+            # its own below.
+            self._verdict_floor.pop(key, None)
+            if state is None or state is MatchType.PENDING:
+                continue
+            if (floor_until_ms is not None
+                    and note.timestamp_ms < floor_until_ms):
+                self._verdict_floor[key] = (
+                    state, self._credit_proved.get(key, True),
+                    self._unreliable.get(key, "strum"))
+            self._undo_match(note, state)
+            self._note_states.pop(key, None)
+            self._credit_proved.pop(key, None)
+            self._unreliable.pop(key, None)
+        # The sweep has to look at that stretch again, and anything waiting
+        # on an audio window belongs to the position being left.
+        self._missed_swept_ms = min(self._missed_swept_ms, song_ms)
+        self._pending_verifications.clear()
+        self._pending_rescues.clear()
+        self.verdict_epoch += 1
+
+    def skip_to(self, song_ms: float) -> None:
+        """The song jumped FORWARD: what it jumped over was never offered.
+
+        `_mark_missed_notes` marks every PENDING note behind the playhead as
+        MISS, which is right for music that went past in front of the player
+        and wrong for music a seek skipped. Spooling to the last bar
+        therefore painted a whole song red and banked it as a run: measured
+        on the player's own files, **44.6 s of playing over a 208 s song,
+        stored as an attempt at 9.2 %** and sitting in `progress.json` beside
+        two real passes at 90 %.
+
+        A skipped note stays PENDING, which every reader already understands
+        as "not reached" -- the run history writes it as `.`, the strip draws
+        nothing, and the score is over what was actually played. Backwards is
+        `forget_from`'s business and is left alone.
+        """
+        # Carried to where the sweep's own CUTOFF will be at that position,
+        # not to the position: the mark is compared against the cutoff, and a
+        # mark ahead of it reads as the song having moved backwards, which
+        # puts the sweep back to zero and undoes exactly this. Notes still
+        # inside the window at the seek target are judged normally -- they
+        # are in front of the player.
+        self._missed_swept_ms = max(
+            self._missed_swept_ms,
+            song_ms - self._timing_window_ms - self._late_window_ms)
+
     def reset(self) -> None:
-        """Clear all state. Call on seek/restart."""
+        """Clear all state. Call on restart or when the filter changes.
+
+        NOT on a seek any more -- see `forget_from`.
+        """
         # Every note is PENDING again, so the missed-note sweep has to start
         # from the beginning again too. See _mark_missed_notes.
         self._missed_swept_ms = 0.0
+        self.verdict_epoch += 1
+        self._unreliable.clear()
+        self._unreadable_strikes.clear()
         self._note_states.clear()
+        self._verdict_floor.clear()
         self.hits = 0
         self.close = 0
         self.misses = 0
         self.notes_proved = 0
         self.notes_by_strum = 0
+        self.notes_from_common_period = 0
         self._credit_proved.clear()
         self._measure_stats.clear()
         self.reset_timing_samples()

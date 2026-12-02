@@ -16,6 +16,12 @@ takes and reporting an octave of "drift" that was only the two lists naming
 different notes.
 
     python tools/check_timestretch.py
+    python tools/check_timestretch.py --engine both
+
+The second form is the A/B between the two engines, and it measures what the
+ear cannot: whether the copy still keeps PITCH and TIME. The sound is for the
+speakers; these two numbers are what every sync point and every offset rest
+on, since an unchanged length is what keeps them describing the file.
 
 It also checks that the stretch KEEPS TIME, which is a different question
 from coming out the right length: a file can be exactly 25 % longer and still
@@ -47,6 +53,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from pickhero.audio import timestretch  # noqa: E402
 from pickhero.audio.timestretch import stretch  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -153,7 +160,7 @@ def click_times(audio, rate=44100, threshold=0.2):
     return np.asarray(out)
 
 
-def keeps_time(tempo: float, rate=44100):
+def keeps_time(tempo: float, rate=44100, engine=timestretch.DEFAULT_ENGINE):
     """(measured spacing, what the new tempo asks for), both in ms.
 
     Measured as the SPACING between clicks rather than their absolute
@@ -162,7 +169,8 @@ def keeps_time(tempo: float, rate=44100):
     first version of this measurement was fooled by exactly that.
     """
     every = 500.0
-    stretched = stretch(click_track(rate=rate), 1.0 / tempo)[:, 0]
+    stretched = stretch(click_track(rate=rate), 1.0 / tempo,
+                        None, engine, rate)[:, 0]
     gaps = np.diff(click_times(stretched, rate))
     return float(gaps.mean()), every / tempo, float(gaps.std())
 
@@ -178,12 +186,27 @@ def main() -> int:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", default=str(REPO_ROOT / "reference_recordings"))
+    ap.add_argument("--engine", default=timestretch.DEFAULT_ENGINE,
+                    choices=[*timestretch.ENGINES, "both"],
+                    help="which engine to measure, or both side by side "
+                         "(that is the A/B: pitch and time are what the ear "
+                         "cannot judge, and every sync point rests on them)")
     args = ap.parse_args()
     root = Path(args.dir)
 
-    print(f"{'Aufnahme':18s} {'Tempo':>6s} {'Laenge':>16s} "
+    engines = list(timestretch.ENGINES) if args.engine == "both" \
+        else [args.engine]
+    for engine in list(engines):
+        why = timestretch.available(engine)
+        if why:
+            print(f"{engine}: {why}")
+            engines.remove(engine)
+    if not engines:
+        return 1
+
+    print(f"{'Aufnahme':18s} {'Engine':12s} {'Tempo':>6s} {'Laenge':>16s} "
           f"{'Tonhoehe':>18s} {'Resampling waere':>18s}")
-    print("-" * 82)
+    print("-" * 95)
     failures = 0
     worst = 0.0
     for label, relative in TAKES:
@@ -193,32 +216,35 @@ def main() -> int:
             continue
         audio, rate = load(path)
         for tempo in SPEEDS:
-            stretched = stretch(audio, 1.0 / tempo)[:, 0]
-            shift, precision = pitch_shift_cents(audio, stretched, rate)
             control, _ = pitch_shift_cents(
                 audio, resample(audio, 1.0 / tempo), rate)
-            length = len(stretched) / len(audio) * tempo   # 1.0 if exact
-            bad = abs(shift) > ALLOWED_CENTS or abs(length - 1.0) > 0.02
-            failures += bad
-            worst = max(worst, abs(shift))
-            print(f"{label:18s} {int(tempo * 100):5d}% "
-                  f"{len(stretched) / rate:7.1f}s ({length:4.2f}x) "
-                  f"{shift:+8.0f} +-{precision:3.0f} ct {control:+15.0f} ct"
-                  f"{'   ZU WEIT' if bad else ''}")
+            for engine in engines:
+                stretched = stretch(audio, 1.0 / tempo, None, engine, rate)[:, 0]
+                shift, precision = pitch_shift_cents(audio, stretched, rate)
+                length = len(stretched) / len(audio) * tempo   # 1.0 if exact
+                bad = abs(shift) > ALLOWED_CENTS or abs(length - 1.0) > 0.02
+                failures += bad
+                worst = max(worst, abs(shift))
+                print(f"{label:18s} {engine:12s} {int(tempo * 100):5d}% "
+                      f"{len(stretched) / rate:7.1f}s ({length:4.2f}x) "
+                      f"{shift:+8.0f} +-{precision:3.0f} ct {control:+15.0f} ct"
+                      f"{'   ZU WEIT' if bad else ''}")
 
     # -- and whether it keeps time, which the length alone does not say ------
     print()
-    print(f"{'Tempo':>6s} {'Klickabstand soll':>18s} {'gemessen':>12s} "
-          f"{'Abweichung':>12s} {'auf 3 Minuten':>15s}")
-    print("-" * 70)
-    for tempo in SPEEDS:
-        measured, wanted, spread = keeps_time(tempo)
-        per_second = (measured - wanted) / wanted * 1000.0
-        bad = abs(per_second) > ALLOWED_DRIFT_MS_PER_S
-        failures += bad
-        print(f"{int(tempo * 100):5d}% {wanted:15.1f} ms {measured:9.1f} ms "
-              f"{per_second:+9.3f} ms/s {per_second * 180:+12.0f} ms"
-              f"{'   ZU VIEL' if bad else ''}")
+    print(f"{'Engine':12s} {'Tempo':>6s} {'Klickabstand soll':>18s} "
+          f"{'gemessen':>12s} {'Abweichung':>12s} {'auf 3 Minuten':>15s}")
+    print("-" * 82)
+    for engine in engines:
+        for tempo in SPEEDS:
+            measured, wanted, spread = keeps_time(tempo, engine=engine)
+            per_second = (measured - wanted) / wanted * 1000.0
+            bad = abs(per_second) > ALLOWED_DRIFT_MS_PER_S
+            failures += bad
+            print(f"{engine:12s} {int(tempo * 100):5d}% {wanted:15.1f} ms "
+                  f"{measured:9.1f} ms {per_second:+9.3f} ms/s "
+                  f"{per_second * 180:+12.0f} ms"
+                  f"{'   ZU VIEL' if bad else ''}")
 
     print()
     if failures:

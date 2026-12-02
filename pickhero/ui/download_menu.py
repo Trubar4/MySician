@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pygame
 
+from pickhero.tabs import downloader
 from pickhero.tabs.downloader import (
     SongsterrResult,
     find,
@@ -36,6 +37,8 @@ from pickhero.tabs.downloader import (
     grab_song,
     sanitize_filename,
 )
+from pickhero.ui.keys import ctrl_held
+from pickhero.ui import clickable
 from pickhero.ui.colors import get_theme
 
 VISIBLE_ITEMS = 14
@@ -53,6 +56,10 @@ class DownloadMenuScreen:
     """Songsterr search/download screen — 3 states: input, results, status."""
 
     def __init__(self, songs_dir: Path, config=None):
+        #: Where the hint line's underlined keys landed. Rebuilt by the
+        #: drawing and read by the App, so a click cannot land on the
+        #: neighbour of the word under the pointer.
+        self._links = clickable.Links()
         self._songs_dir = songs_dir
         # Optional so the screen can still be built and drawn without one.
         # What it costs when absent is the remembering, not the download.
@@ -63,6 +70,10 @@ class DownloadMenuScreen:
         self._selected = 0
         self._scroll_offset = 0
         self._status_msg = ""
+        #: The lines UNDER the status message. A fix the player has to type
+        #: is wider than one line and is lost at both ends if it is centred
+        #: unwrapped, so these are drawn the way `_notes` already are.
+        self._status_notes: list[str] = []
         self._searching = False
         self._downloading = False
         self._download_result: str | None = None  # "downloaded" or "failed"
@@ -96,6 +107,7 @@ class DownloadMenuScreen:
         if event.key == pygame.K_RETURN and self._query.strip() and not self._searching:
             self._searching = True
             self._status_msg = "Searching..."
+            self._status_notes = []
             self._state = "status"
             thread = threading.Thread(target=self._do_search, daemon=True)
             thread.start()
@@ -104,7 +116,7 @@ class DownloadMenuScreen:
         # Ctrl+V, because a Songsterr URL is 60 characters of slug nobody
         # types. Without this "paste a link" means "read it off the screen
         # and copy it in by hand", which is not pasting.
-        if event.key == pygame.K_v and event.mod & pygame.KMOD_CTRL:
+        if event.key == pygame.K_v and ctrl_held(event):
             from pickhero.ui.clipboard import clipboard_text
             # One line, whitespace out. A URL copied from a browser can
             # arrive with a trailing newline, and `song_id_of` would still
@@ -112,6 +124,9 @@ class DownloadMenuScreen:
             pasted = " ".join(clipboard_text().split())
             if pasted:
                 self._query += pasted
+            else:
+                from pickhero.ui import clipboard
+                self._notes = [f"Nothing pasted — {clipboard.last_error}"]
             return None
 
         if event.key == pygame.K_BACKSPACE:
@@ -202,6 +217,9 @@ class DownloadMenuScreen:
         out = ["Search Songsterr", f"Query: {self._query}"]
         if self._status_msg:
             out.append(self._status_msg)
+        # Both lists, or `Ctrl+C` on the failure that most needs sending
+        # copies the headline and leaves the command out of it.
+        out += list(self._status_notes)
         out += list(self._notes)
         out += [f"{'> ' if i == self._selected else '  '}"
                 f"{r.artist} - {r.title}  (s{r.song_id})"
@@ -240,16 +258,36 @@ class DownloadMenuScreen:
         if results:
             self._state = "results"
         else:
-            self._status_msg = ("Songsterr has no song with that id. "
-                                "Press ESC to try again."
-                                if self._query.strip().isdigit() else
-                                "No results found. Press ESC to try again.")
+            self._status_msg, self._status_notes = self._nothing_came_back()
         self._wake()
+
+    def _nothing_came_back(self) -> tuple[str, list[str]]:
+        """Why the search found nothing, which was four problems in one line.
+
+        *"Die Songsterr Suche bringt auf Mac keine Ergebnisse."* It said "No
+        results found" -- which is also what it says when the machine is
+        offline, when a proxy refuses, and when the HTTPS handshake cannot be
+        verified. For three of those the player is being sent to retype his
+        query, which cannot possibly help.
+
+        `downloader.last_error` is empty when Songsterr really answered and
+        had nothing, so that sentence is kept for the case it was written
+        for.
+        """
+        reason = downloader.last_error
+        if not reason:
+            return ("Songsterr has no song with that id."
+                    if self._query.strip().isdigit() else
+                    "No results found.", ["Press ESC to try again."])
+        notes = list(downloader.trust_store_fix())
+        notes.append("Press ESC to try again.")
+        return f"Could not reach Songsterr: {reason}", notes
 
     def _start_download(self, result: SongsterrResult) -> None:
         """Begin download in background thread."""
         self._downloading = True
         self._status_msg = f"Downloading {result.artist} - {result.title}..."
+        self._status_notes = []
         self._state = "status"
         thread = threading.Thread(
             target=self._do_download, args=(result,), daemon=True
@@ -275,15 +313,39 @@ class DownloadMenuScreen:
             # own that does. The bar map came down anyway and is already
             # sitting in the songs folder waiting for a tab of that name, so
             # the useful thing to say is the NAME.
+            #
+            # **And everything else `grab` reported, which this branch used
+            # to throw away.** The tab, the bar map and the audio are three
+            # separate requests and `grab.notes` says what became of each --
+            # "No bar map: ...", "Songsterr has no timing for this tab.",
+            # "No audio: ffmpeg was not found". Printing `notes[0]` alone
+            # meant a download that fetched the map and failed only on the
+            # tab looked identical to one that fetched nothing at all, which
+            # is exactly how the player read it: *"es wird nichts geladen,
+            # weder Gp, noch map noch mp3"*. He could not tell, because the
+            # screen did not say.
             self._notes = [grab.notes[0] if grab.notes
                            else "The tab could not be downloaded."]
+            rest = list(grab.notes[1:])
+            if grab.bars:
+                # The block below names the count, so `grab`'s own bar-map
+                # line would be the same number twice.
+                rest = [n for n in rest if not n.startswith("Bar map:")]
+            self._notes += rest
             if grab.bars:
                 self._notes.append(f"Its bar map ({grab.bars} bars) is saved "
                                    f"and waiting.")
                 self._notes.append(f"Fetch the tab yourself and save it in "
-                                   f"your songs folder as:")
-                self._notes.append(grab.wanted_name)
-                self._notes.append("Then the sync is already set up.")
+                                   f"your songs folder under this NAME (any "
+                                   f"Guitar Pro extension will do):")
+                self._notes.append(Path(grab.wanted_name).stem)
+                # The count, because the map is refused where the tab has
+                # FEWER bars than it -- there is nowhere to put the extra
+                # ones. A tab rebuilt by a third-party downloader can differ
+                # from Songsterr's own bar grid, and then the map is dropped
+                # in silence and the song falls back to the listening.
+                self._notes.append(f"It needs {grab.bars} bars, or the map "
+                                   f"cannot be used.")
             self._notes.append("Songsterr is open in your browser.")
             self._status_msg = f"{name} — not downloaded"
             webbrowser.open(get_songsterr_url(result.song_id, result.title,
@@ -298,6 +360,7 @@ class DownloadMenuScreen:
         self._notes = [f"Tab: {grab.tab_path.name}"] + list(grab.notes)
         self._remember(grab.tab_path.stem, grab)
         self._status_msg = f"Downloaded: {name}"
+        self._status_notes = []
         self._download_result = "downloaded"
         self._wake()
 
@@ -331,7 +394,13 @@ class DownloadMenuScreen:
         except (OSError, AttributeError, ValueError) as exc:
             self._notes.append(f"Settings not saved: {exc}")
 
+    @property
+    def links(self) -> clickable.Links:
+        """Where the hint line's underlined keys landed, for the App to ask."""
+        return self._links
+
     def render(self, surface: pygame.Surface) -> None:
+        self._links.clear()
         t = get_theme()
         surface.fill(t.menu_bg)
         w, h = surface.get_size()
@@ -385,8 +454,8 @@ class DownloadMenuScreen:
 
         hint = ("ENTER: search  |  Ctrl+V: paste a link  |  "
                 "Ctrl+C: copy this screen  |  ESC: back")
-        hint_surf = hint_font.render(hint, True, t.hud_text)
-        surface.blit(hint_surf, (w // 2 - hint_surf.get_width() // 2, h - 36))
+        clickable.blit_centred(surface, hint_font, hint, h - 36, w,
+                               t.hud_text, self._links)
 
     def _render_results(self, surface, w, h, item_font, hint_font, t) -> None:
         marked = any(r.by_id for r in self._results)
@@ -438,12 +507,26 @@ class DownloadMenuScreen:
 
         hint = ("UP/DOWN: navigate  |  ENTER: tab + sync + audio  |  "
                 "ESC: back to search")
-        hint_surf = hint_font.render(hint, True, t.hud_text)
-        surface.blit(hint_surf, (w // 2 - hint_surf.get_width() // 2, h - 36))
+        clickable.blit_centred(surface, hint_font, hint, h - 36, w,
+                               t.hud_text, self._links)
 
     def _render_status(self, surface, w, h, item_font, hint_font, t) -> None:
         msg_surf = item_font.render(self._status_msg, True, t.hud_text)
         surface.blit(msg_surf, (w // 2 - msg_surf.get_width() // 2, h // 2))
+
+        # Wrapped and line by line, the way `_render_done` already draws its
+        # notes: `render` is single-line, so a "\n" in the message is not a
+        # line break but a box -- and a centred line wider than the window
+        # loses BOTH ends, which is where a path and a command live.
+        if self._status_notes:
+            from pickhero.ui.footer import wrap_words
+            row = 0
+            for note in self._status_notes:
+                for part in wrap_words(note, hint_font, w - 80):
+                    line = hint_font.render(part, True, t.hud_text)
+                    surface.blit(line, (w // 2 - line.get_width() // 2,
+                                        h // 2 + 34 + row * 24))
+                    row += 1
 
         # Four network steps in a row, one of them a whole song's audio.
         # Without a bar that is thirty seconds of a frozen-looking screen,
@@ -476,14 +559,23 @@ class DownloadMenuScreen:
         head = item_font.render(self._status_msg, True, t.hud_accent)
         surface.blit(head, (w // 2 - head.get_width() // 2, 110))
 
+        # Wrapped, because these are sentences and one of them is the list
+        # of fields a revision holds. Centred and unwrapped, anything wider
+        # than the window loses BOTH ends -- and the end is where `tracks`
+        # and `source` are.
+        from pickhero.ui.footer import wrap_words
         top = 170
-        for i, note in enumerate(self._notes):
-            line = hint_font.render(note, True, t.hud_text)
-            surface.blit(line, (w // 2 - line.get_width() // 2, top + i * 26))
+        row = 0
+        for note in self._notes:
+            for part in wrap_words(note, hint_font, w - 80):
+                line = hint_font.render(part, True, t.hud_text)
+                surface.blit(line, (w // 2 - line.get_width() // 2,
+                                    top + row * 26))
+                row += 1
 
         hint = "Ctrl+C: copy this screen  |  any key: back to the songs"
-        hint_surf = hint_font.render(hint, True, t.hud_text)
-        surface.blit(hint_surf, (w // 2 - hint_surf.get_width() // 2, h - 36))
+        clickable.blit_centred(surface, hint_font, hint, h - 36, w,
+                               t.hud_text, self._links)
 
     def _ensure_visible(self) -> None:
         if self._selected < self._scroll_offset:

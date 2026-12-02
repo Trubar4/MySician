@@ -43,6 +43,43 @@ QUARTER_HEADS = 2.6
 # eye there are two notes rather than one wide one.
 MIN_GAP_HEADS = 1.18
 
+# How much WIDER than proportional a bar may be drawn so that its shortest
+# note still clears MIN_GAP_HEADS. The floor used to be applied gap by gap,
+# which equalises exactly the notes it is meant to keep apart: in bar 38 of
+# the player's November Rain an eighth came out 65 px and a sixteenth 59 px
+# -- 10 % apart for twice the duration -- so the playhead crossed the
+# sixteenths 1.82x faster than the eighths beside them.
+#
+#   *"Es müssten aber manche Töne breiter sein. Niemand sagt, dass jeder
+#    Takt gleich viel Platz in der Breite haben muss."*
+#
+# He is right, and the fix is his: stretch the whole BAR instead, so the
+# gaps keep their exact ratios and the playhead runs at one speed through
+# it. The stretch a note value needs is MIN_GAP_HEADS / QUARTER_HEADS x
+# (crotchet / gap) and is independent of the head size -- 0.91 for an
+# eighth (nothing to do), 1.82 for a sixteenth, 2.72 for a triplet
+# sixteenth, 3.63 for a thirty-second.
+#
+# 2.0 covers the sixteenth with headroom and is measured, not chosen.
+# Swept over 23 guitar tracks of 9 songs:
+#
+#   cap          1.82   1.9    2.0    2.2    2.5    2.72
+#   bars still varying >5%     47     47     47     46     46     25
+#   rows a single bar overflows  5      6      6     25     55     55
+#
+# A plateau from 1.82 to 2.0 and then a cliff: past 2.0 a bar wider than a
+# whole line has to be SQUEEZED, heads touch and the row is `crowded` --
+# which is a worse picture than a bar whose playhead speed varies, and it
+# buys one bar in nineteen hundred rows. Total rows are identical at every
+# cap, so the cap costs no page turns at all; what the stretch itself costs
+# is +11 % of them (1686 -> 1879), which is the trade he asked for.
+#
+# It is also what keeps a degenerate bar drawable: two anchors a fraction
+# of a millisecond apart would otherwise ask for a stretch of 10^13. Past
+# the cap the gap is floored individually, exactly as every gap used to be,
+# so two heads can still never overlap.
+MAX_BAR_STRETCH = 2.0
+
 # A bar this much wider than the row it is in cannot be helped by breaking
 # the line -- it is a bar too dense to draw at this size, and it is squeezed
 # rather than dropped. Reported, never silent: see `Row.crowded`.
@@ -69,10 +106,14 @@ LANE_HEADS = 1.18
 NUMBER_STRIP = 20
 # And the taller strip a row gets when the chord names are on: they are read
 # at a glance from a distance, the way the scrolling board draws them, so
-# they need the height a bar number does not.
-CHORD_STRIP = 54
-# Air between one row and the next, so the eye can tell them apart.
-ROW_GAP = 18
+# they need the height a bar number does not. It was 54, which let the name
+# grow to 34 px -- bigger than anything else on the screen, and paid for out
+# of the NOTES: 34 px of strip on each of two rows is 68 px of head.
+CHORD_STRIP = 42
+# Air between one row and the next, so the eye can tell them apart. Measured
+# rather than felt: at 12 the rows are still plainly two, and the six saved
+# go into the head, which is the thing being read.
+ROW_GAP = 12
 # How thick each string is drawn, relative to the thinnest, index 0 = high e.
 # Not invented: these are the gauges of a light set -- .010 .013 .017 .026
 # .036 .046 -- divided by the first. A guitarist reads the low E as a rope
@@ -190,6 +231,12 @@ class Row:
     # which means some heads in it DO touch. Said out loud rather than left
     # to be discovered.
     crowded: bool
+    # How WIDE a head is drawn on this row. The song's, except on a row
+    # holding one bar too dense to part at that size -- see `lay_out`. The
+    # height never changes, so a narrowed head is the same note squeezed
+    # sideways, which is what the scrolling board has always done to buy
+    # look-ahead.
+    head: float = 0.0
 
     def x_at(self, ms: float) -> float:
         """Where the playhead is at this moment, in pixels from the left.
@@ -210,6 +257,48 @@ class Row:
         share = (ms - self.times[i]) / span
         return self.xs[i] + (self.xs[i + 1] - self.xs[i]) * share
 
+    def ms_at(self, x: float) -> float:
+        """Which moment sits at this x -- the inverse of `x_at`.
+
+        Both directions read the SAME anchors, so a click lands exactly
+        where the playhead would have stood for that moment. Two separate
+        mappings would disagree by however much the layout squeezed a bar,
+        which is most of a row on anything dense.
+        """
+        if x <= self.xs[0]:
+            return self.times[0]
+        if x >= self.xs[-1]:
+            return self.times[-1]
+        i = max(0, bisect_right(self.xs, x) - 1)
+        i = min(i, len(self.xs) - 2)
+        span = self.xs[i + 1] - self.xs[i]
+        if span <= 0:
+            return self.times[i]
+        share = (x - self.xs[i]) / span
+        return self.times[i] + (self.times[i + 1] - self.times[i]) * share
+
+    def moment_at(self, x: float) -> float:
+        """The moment the player POINTED AT: the nearest anchor to this x.
+
+        A raw `ms_at` is a position, and a position inside a note head is
+        already a hundred milliseconds past the note -- clicking a note would
+        land just after it, which is the one place it is no use. The anchors
+        are the moments this row gave room to (every onset, and the bar's own
+        edges), so the nearest one is the thing that was aimed at.
+
+        Nearest in X rather than in time, because that is what the eye
+        judged: on a squeezed bar two anchors far apart in time sit a few
+        pixels apart, and the pixels are what the hand aimed with.
+        """
+        if x <= self.xs[0]:
+            return self.times[0]
+        if x >= self.xs[-1]:
+            return self.times[-1]
+        i = max(0, bisect_right(self.xs, x) - 1)
+        i = min(i, len(self.xs) - 2)
+        near = i if x - self.xs[i] <= self.xs[i + 1] - x else i + 1
+        return self.times[near]
+
     def holds(self, ms: float) -> bool:
         """Whether this moment belongs to this row."""
         return self.start_ms <= ms < self.end_ms
@@ -229,12 +318,142 @@ def _bar_anchors(bar: MeasureInfo, notes: list[NoteEvent]) -> list[float]:
 def _widths(anchors: list[float], per_ms: float, min_gap: float) -> list[float]:
     """How wide each gap in a bar wants to be.
 
-    Proportional to time, but never narrower than two heads can sit apart.
-    That single `max` is the whole idea: rhythm is visible wherever there is
-    room for it, and legibility wins wherever there is not.
+    Strictly proportional to time, with the WHOLE BAR stretched until its
+    shortest gap clears `min_gap`. Keeping the ratios exact is the point: a
+    bar is the stretch of music the playhead crosses between two bar lines,
+    and a floor applied gap by gap makes it cross one note faster than the
+    next -- which is the thing the player was reading off the screen.
+
+    The stretch is bounded by `MAX_BAR_STRETCH`, and what it cannot reach is
+    floored one gap at a time as before, so two heads never overlap however
+    pathological the bar.
     """
-    return [max((b - a) * per_ms, min_gap)
-            for a, b in zip(anchors, anchors[1:])]
+    wanted = [(b - a) * per_ms for a, b in zip(anchors, anchors[1:])]
+    if not wanted:
+        return wanted
+    smallest = min(wanted)
+    stretch = 1.0
+    if 0.0 < smallest < min_gap:
+        stretch = min(MAX_BAR_STRETCH, min_gap / smallest)
+    return [max(w * stretch, min_gap) for w in wanted]
+
+
+def quarter_ms(bar: MeasureInfo, fallback_ms: float) -> float:
+    """How long a crotchet lasts IN THIS BAR.
+
+    A tempo per song is the wrong unit for an engraving, and the song that
+    found it says so with no room for argument: Guns N' Roses' "November
+    Rain" is written at a header tempo of 70 and PLAYS at twelve tempos
+    between 70 and 91. Spacing was `(gap in ms) x QUARTER_HEADS / 857 ms`
+    for the whole piece, so a quarter was 2.6 heads only where the music
+    really ran at 70 -- and an eighth came out
+
+        1.30 heads at 70 BPM     1.20 at 76     **1.17 at 78**     1.00 at 91
+
+    against a floor of `MIN_GAP_HEADS` = 1.18. **The eighth note straddles
+    the floor at 77 BPM**, so bar 42 drew its eighths proportionally and bar
+    34 -- the same written rhythm, two bars of music away -- floored them to
+    the width of a sixteenth. Which is exactly what the player reported:
+    *"kürzere Noten und Pausen und längere Noten können dieselbe Breite
+    haben und der Progress-Bar wandert schneller oder langsamer"*, in bars
+    34-45 of that song.
+
+    Read per bar, a note VALUE is the same width wherever it is written, the
+    floor bites only on sixteenths and faster -- which is what it is for --
+    and `CLAUDE.md`'s own rule about GP files finally reaches this module:
+    *"Tempo changes: GP files can have tempo changes per measure. Track
+    cumulative time, don't assume constant BPM."*
+
+    The bar's own length divided by the crotchets in it, so a 3/4 or a 6/8
+    bar is read as the music written in it rather than as a quarter of
+    whatever it lasts. A bar with no length or no signature falls back to the
+    header tempo, which is what the whole song used to use.
+    """
+    beats = bar.beats or 4
+    beat_type = bar.beat_type or 4
+    quarters = beats * 4.0 / beat_type if beat_type else 4.0
+    length = bar.end_ms - bar.start_ms
+    if length <= 0 or quarters <= 0:
+        return fallback_ms
+    return length / quarters
+
+
+# What share of a song's bars has to be narrow enough to share a line with
+# the bar after it. See `head_width_for`: the head is as TALL as the screen
+# allows and as WIDE as the music allows, and this says how much of the
+# music gets a vote.
+#
+# It is a fitted number and there is no plateau to hide behind. Swept over
+# 17 guitar tracks of 7 songs at the player's own 1920 window:
+#
+#   percentile      0.80   0.85   **0.90**   0.95   1.00
+#   head width      47-58  47-58  **45-58**  41-58  30-58
+#   rows holding one bar   198    173  **125**     80      6
+#
+# 1.00 means the song's single densest bar sets the head for the whole
+# piece, which is the pathology `MAX_BAR_STRETCH` already exists to refuse
+# one level down. 0.90 keeps the full-size head on 8 of those 17 tracks and
+# narrows the dense ones by a fifth.
+PAIR_PERCENTILE = 0.90
+
+
+def bar_units(timeline: Timeline, passes: object = None) -> list[float]:
+    """Each bar's width at a head of ONE pixel, in bar order.
+
+    Every width in `lay_out` is linear in the head, so this is the whole
+    song measured once in a unit the head can then be chosen against --
+    which is what makes `head_width_for` arithmetic rather than a search.
+    """
+    measures = list(timeline.measures)
+    notes = [n for n in timeline.notes if passes is None or passes(n)]
+    if not measures:
+        return [1.0]
+    written_quarter = 60_000.0 / max(1, timeline.metadata.tempo)
+    out = []
+    for bar in measures:
+        anchors = _bar_anchors(bar, notes)
+        per_ms = QUARTER_HEADS / quarter_ms(bar, written_quarter)
+        out.append(sum(_widths(anchors, per_ms, MIN_GAP_HEADS)))
+    return out
+
+
+def head_width_for(units: list[float], line: float, tall: float) -> float:
+    """How WIDE a head may be drawn, given how tall the screen lets it be.
+
+    *"Nun ist ab und zu nur noch ein Takt in einer ganzen Zeile, obwohl die
+    Koepfe schmaler gemacht werden koennten und 2 Takte Platz haetten."*
+
+    He is right, and the arithmetic says there is no other lever. With the
+    gaps of a bar in exact proportion, the bar's width is
+
+        (bar duration / its shortest gap) x MIN_GAP_HEADS heads
+
+    -- so a 4/4 bar is 16 x 1.18 heads the moment it contains ONE sixteenth,
+    whether it holds two notes or sixteen. At a 58 px head that is 1095 px
+    and two of them do not fit a 1786 px line. Nothing between "stretch the
+    bar" and "do not" exists: a partial stretch leaves the short gaps on the
+    floor, so the bar is just as wide AND the playhead speed varies again
+    (swept: capping the bar at half a line left 320 one-bar rows and brought
+    475 of the 504 uneven bars back).
+
+    The head is the lever, and it does not have to be square. The scrolling
+    board already squeezes a head sideways while it keeps the lane's full
+    height; here the two questions are simply asked of different things:
+    the VERTICAL room says how tall a head can be, and the music says how
+    wide it may be before two bars stop fitting a line.
+
+    Measured over 17 guitar tracks: rows holding a single bar 362 -> 125,
+    and the whole song comes out in 1215 rows against 1418 -- fewer page
+    turns than before the proportional spacing was built at all.
+    """
+    if not units or line <= 0:
+        return tall
+    pairs = sorted(a + b for a, b in zip(units, units[1:])) or [max(units)]
+    want = pairs[min(len(pairs) - 1,
+                     int(PAIR_PERCENTILE * (len(pairs) - 1)))]
+    if want <= 0:
+        return tall
+    return max(MIN_HEAD_PX, min(tall, line / want))
 
 
 def lay_out(timeline: Timeline, width: float, head_px: float,
@@ -253,33 +472,73 @@ def lay_out(timeline: Timeline, width: float, head_px: float,
         measures = [MeasureInfo(index=0, start_ms=0.0,
                                 end_ms=max(1.0, timeline.duration_ms))]
 
-    quarter_ms = 60_000.0 / max(1, timeline.metadata.tempo)
-    per_ms = (QUARTER_HEADS * head_px) / quarter_ms
-    min_gap = MIN_GAP_HEADS * head_px
+    # Only the FALLBACK, for a bar that cannot say how long a crotchet is in
+    # it. Every bar that can is read on its own -- see `quarter_ms`.
+    written_quarter = 60_000.0 / max(1, timeline.metadata.tempo)
+
+    def plan_at(bar, anchors, head):
+        per_ms = (QUARTER_HEADS * head) / quarter_ms(bar, written_quarter)
+        widths = _widths(anchors, per_ms, MIN_GAP_HEADS * head)
+        return bar, anchors, widths, sum(widths), head
 
     plans = []
     for bar in measures:
         anchors = _bar_anchors(bar, notes)
-        widths = _widths(anchors, per_ms, min_gap)
-        plans.append((bar, anchors, widths, sum(widths)))
+        plan = plan_at(bar, anchors, head_px)
+        if width > 0 and plan[3] > width:
+            # Denser than a whole line can hold at the song's head size, so
+            # the heads of THIS bar are narrowed until it fits.
+            #
+            # *"Ich dachte wir aendern in solchen Takten die Geschwindigkeit
+            # des Progressbars und machen die Koepfe so schmal, dass die
+            # Zahlen gerade noch ohne Ueberlappung lesbar sind."* He is
+            # right, and the arithmetic says the head is the only lever: in
+            # the bar that prompted it -- 48 notes 81 ms apart in a double
+            # bar of "Carol Of The Bells" -- every gap is the SAME, so there
+            # is nothing for a stretch to redistribute. It needs 56.6 head
+            # widths against the song's median of 15.6, which is why
+            # `head_width_for`'s 90th percentile does not see it: two bars
+            # of 98 are the top 2 %, and narrowing the whole song for them
+            # takes the fret numbers from 37 px of type to 19.
+            #
+            # Every width here is linear in the head, so the size that makes
+            # this bar exactly fill the line is arithmetic rather than a
+            # search. Floored at `MIN_HEAD_PX`: below that a two-digit fret
+            # number no longer fits inside its own head and `_draw_sheet_row`
+            # drops it, which is worse than a touching head -- a bar you
+            # cannot read the frets of is not parted, it is gone. A bar that
+            # still does not fit at the floor stays `crowded` and says so.
+            own = max(MIN_HEAD_PX, head_px * width / plan[3])
+            if own < head_px:
+                plan = plan_at(bar, anchors, own)
+        plans.append(plan)
 
     rows: list[Row] = []
     batch: list[tuple] = []
     taken = 0.0
     for plan in plans:
-        wanted = plan[3]
-        if batch and taken + wanted > width:
-            rows.append(_row(len(rows), batch, taken, width, head_px, notes))
+        wanted, head = plan[3], plan[4]
+        # A narrowed bar takes a row of its own, so two head sizes are never
+        # side by side: the size changes only where the music does, at a
+        # line break. It would end up alone anyway -- it fills the line by
+        # construction -- but saying so is what makes that a rule rather
+        # than an accident of the arithmetic.
+        alone = head != head_px
+        if batch and (alone or taken + wanted > width):
+            rows.append(_row(len(rows), batch, taken, width, notes))
             batch, taken = [], 0.0
         batch.append(plan)
         taken += wanted
+        if alone:
+            rows.append(_row(len(rows), batch, taken, width, notes))
+            batch, taken = [], 0.0
     if batch:
-        rows.append(_row(len(rows), batch, taken, width, head_px, notes))
+        rows.append(_row(len(rows), batch, taken, width, notes))
     return rows
 
 
 def _row(index: int, batch: list[tuple], taken: float, width: float,
-         head_px: float, notes: list[NoteEvent]) -> Row:
+         notes: list[NoteEvent]) -> Row:
     """Justify one row to the full width and place its notes.
 
     Stretched when the bars ask for less than the line has -- an engraver
@@ -288,11 +547,13 @@ def _row(index: int, batch: list[tuple], taken: float, width: float,
     case where heads are allowed to touch and the row says so.
     """
     scale = width / taken if taken > 0 else 1.0
+    # One head per row, because a narrowed bar is alone on its own.
+    head_px = batch[0][4]
     times: list[float] = []
     xs: list[float] = []
     bar_lines: list[float] = []
     x = 0.0
-    for bar, anchors, widths, _ in batch:
+    for bar, anchors, widths, _, _ in batch:
         bar_lines.append(x)
         for anchor, w in zip(anchors, widths):
             times.append(anchor)
@@ -306,8 +567,8 @@ def _row(index: int, batch: list[tuple], taken: float, width: float,
     row = Row(index=index, first_bar=batch[0][0].index,
               last_bar=batch[-1][0].index, start_ms=start_ms, end_ms=end_ms,
               notes=(), bar_lines=tuple(bar_lines), times=tuple(times),
-              xs=tuple(xs), crowded=scale < CROWDED)
-    return replace(row, notes=_place(row, notes, head_px, width))
+              xs=tuple(xs), crowded=scale < CROWDED, head=head_px)
+    return replace(row, notes=_place(row, notes, row.head, width))
 
 
 def _place(row: Row, notes: list[NoteEvent], head_px: float,

@@ -28,8 +28,11 @@ from pickhero.matcher import (FINE_MS, STRING_MIN_SAMPLES, MatchType,
                               NoteMatcher)
 from pickhero.audio import midi_playback
 from pickhero.audio import output
+from pickhero.audio import syncmap
 from pickhero.audio.syncmap import SyncMap
+from pickhero import drill as drill_mod
 from pickhero import practice_log
+from pickhero import runs
 from pickhero.progress import ProgressTracker
 from pickhero.tabs.chords import name_chord
 from pickhero.tabs.timeline import NoteEvent, Timeline
@@ -37,6 +40,8 @@ from pickhero.audio.note_utils import (
     freq_to_cents_deviation, is_standard_tuning, midi_to_name, tuning_name,
     tuning_notes,
 )
+from pickhero.ui.footer import wrap_on_bars as _wrap_on_bars
+from pickhero.ui.keys import CTRL_MODS, ctrl_held, shift_held  # noqa: F401  (re-exported)
 from pickhero.ui.colors import (
     OPEN_STRING_COLOR,
     STRING_COLORS,
@@ -44,9 +49,14 @@ from pickhero.ui.colors import (
     dimmed,
     get_theme,
     lightened,
+    unsure,
 )
 from pickhero.ui.feedback import FeedbackRenderer
+from pickhero.ui import clickable
+from pickhero.ui import help_search
 from pickhero.ui import sheet
+from pickhero.ui import strip
+from pickhero.ui.stats_view import StatsOverlay
 
 # Layout constants
 LANE_TOP_MARGIN = 80
@@ -288,85 +298,44 @@ MP3_STUCK_DRIFT_MS = 250.0
 # Long enough that the sync has had at least one correction attempt at it.
 MP3_STUCK_FOR_MS = 3000.0
 
-# Input level advice. A level at or below this has not been measured yet --
-# the meter reads -120 dB before any audio arrives.
-SIGNAL_UNKNOWN_DB = -119.0
-# An RMS this high over a 512-sample hop means the peaks are already against
-# the ceiling, and a clipped waveform has no period for YIN to find.
-CLIPPING_DB = -8.0
-# How loud the loudest hop has to be for the detector to keep its grip.
-# Measured, not guessed: the player's own play-along take was attenuated in
-# steps and read back through the real detector, which gives the level at
-# which pitch accuracy starts to rot. In the same units the HUD shows (RMS
-# over one 512-sample hop):
+# A recording leads the picture because its clock is in the sound card and
+# cannot be bent without a seek. That argument needs the clock to be RUNNING,
+# and `_mp3_leads` never asked: a stream on a device that is not consuming it
+# reports a position that stands still, the gap to the song grows, and past
+# `SYNC_SNAP_MS` the picture is thrown back to it -- over and over, on every
+# song. *"Beim nur laufen lassen ohne zu spielen springt es immer mal wieder
+# zurueck und geht 2x durch manche Takte."* With `U` off it stopped, which is
+# what says the dragging is this and nothing else.
 #
-#   loudest hop   -20   -32   -38   -44   -50   -56 dB
-#   heard right    96    96    91    83    52     9 %
+# Both numbers are REASONED rather than fitted, and say so. There is nothing
+# to fit them against: the fault has never been reproduced here, and the only
+# honest claim is that a position which does not move is not a clock.
 #
-# So the knee sits around -38 and the collapse below -44. Note what fails
-# first: strikes keep arriving, they just carry the WRONG PITCH -- which is
-# why "few strikes" is the wrong thing to look for, and why the completion
-# screen counts strikes heard next to notes landed.
-QUIET_PEAK_DB = -40.0
-# How far the loudest playing must clear the gate before the gate itself is
-# the thing eating the notes. A strike decays fast, so most of a note sits
-# well below its own peak.
-QUIET_MARGIN_DB = 12.0
-# How far the quietest moment must stay UNDER the gate before background hum
-# starts firing onsets of its own.
-NOISE_MARGIN_DB = 6.0
+# A whole second, because `get_pos()` advances in the mixer's own steps --
+# 46 ms at the shipped buffer -- so a single frame regularly reads the same
+# millisecond twice and frame-by-frame would convict a healthy recording.
+MP3_STALL_WINDOW_MS = 1000.0
+# A quarter of real time. Generously below anything real: the practice speed
+# is already divided out of `heard_ms`, and the loosest genuine case -- a pull
+# saturated against a map that demands more than it may give -- does not slow
+# `get_pos()` down at all. This is deliberately NOT `MP3_STUCK_DRIFT_MS`,
+# which asks whether the recording is IN SYNC; borrowing it would convict a
+# saturated pull, and the two questions are fixed in different places.
+MP3_STALL_FRACTION = 0.25
+# Above this much more than real time, something MOVED the recording -- a
+# seek, a loop turn, a resume. That is not a reading of its clock either way,
+# so the window restarts rather than answering.
+MP3_STALL_SLACK_MS = 250.0
 
-
-def gate_band(peak: float, floor: float) -> tuple[float, float]:
-    """The window a noise gate may sit in, as (lowest, highest).
-
-    Above the room by NOISE_MARGIN_DB so hum does not fire onsets of its own,
-    and below the playing by QUIET_MARGIN_DB so a decaying note survives --
-    capped by `MAX_GATE_DB`, which is the level at which the DETECTOR gives
-    up and therefore the point past which gating wins nothing.
-
-    The band can be EMPTY (lowest > highest) and that is a real state, not an
-    error: a hot, compressed signal has less than NOISE_MARGIN_DB +
-    QUIET_MARGIN_DB of range to put a gate in. It has to be a state the
-    advice can express, because for one cycle it was not -- the two pieces of
-    advice named keys that undo each other, and with no gate able to satisfy
-    both, the panel asked for X, then C, then X for ever. Which is what the
-    player saw, and they pressed C until the gate reached the old ceiling and
-    the clean half of the song stopped being heard.
-    """
-    return floor + NOISE_MARGIN_DB, min(peak - QUIET_MARGIN_DB, MAX_GATE_DB)
-
-
-def suggested_gate_db(peak: float, floor: float) -> float:
-    """A gate inside the band, on the 5 dB grid the X and C keys move in.
-
-    As LOW in the band as still clears the room: the two failures are not
-    each other's equals. A gate under the room costs spurious onsets, which
-    the confidence filter and the matcher's candidate search already throw
-    away; a gate over the playing costs the strikes themselves, and a strike
-    that never arrives cannot be recovered by anything downstream.
-    """
-    lowest, highest = gate_band(peak, floor)
-    target = math.ceil(lowest / 5.0) * 5.0
-    if target > highest:
-        target = math.floor(highest / 5.0) * 5.0
-    return max(MIN_GATE_DB, min(MAX_GATE_DB, target))
-# Per frame, so one loud accident does not fix the advice in place for the
-# rest of the song.
-LEVEL_DECAY_DB = 0.05
-
-# The room is what the microphone hears while the song is NOT running, which
-# is the only moment it can be read: a low percentile of a take that is being
-# PLAYED is not the room. Measured across one session's reference takes, the
-# 2nd percentile ranged from -35 dB on a dense passage with no gaps to -94 dB
-# on a sparse one, against a recorded room of -73 -- so a percentile says how
-# busy the playing was, not how quiet the room is.
-#
-# A median over the most recent readings, so a session that changes (a fan, a
-# different guitar) is followed and one frame of the guitar being put down is
-# not. At 60 frames a second the minimum is about a second and a half.
-ROOM_WINDOW = 300
-ROOM_SAMPLES = 90
+# The input level: the thresholds, the gate band, and the verdict on a run.
+# Re-exported here because the tests and tools import them from this module,
+# and because one definition is the whole point -- the live HUD advice and the
+# completion screen must not grade the same run differently.
+from pickhero.level import (  # noqa: E402
+    CLIPPING_DB, LEVEL_DECAY_DB, NOISE_MARGIN_DB, PLAYING_WINDOW_DB,
+    QUIET_MARGIN_DB, QUIET_PEAK_DB, ROOM_SAMPLES,
+    ROOM_STEP, ROOM_WINDOW, hears_the_room, quietest_stretch,
+    SIGNAL_UNKNOWN_DB, gate_band, suggested_gate_db, too_quiet)
 
 # Auto-sync confidence. Scatter does not invalidate the median — a player is
 # simply not a metronome — it only means more strikes are needed before the
@@ -379,7 +348,12 @@ AUTO_SYNC_MIN_SAMPLES = 8
 # HUD line now ask the report.
 
 
-# 60 FPS is a 16.7 ms budget for everything a frame does.
+# 60 FPS is a 16.7 ms budget for everything a frame does -- and also one
+# frame of the strike's journey from the capture thread to the matcher. The
+# 60 Hz budget rather than what the machine really managed: a grace period
+# that moved with the frame rate would make two runs of the same song
+# incomparable. Defined twice for a while, with the same value and two
+# comments, which is one answer with two owners.
 FRAME_BUDGET_MS = 1000.0 / 60.0
 
 # How far a gap between two pictures may sit from the usual one before it
@@ -392,6 +366,53 @@ FRAME_EVEN_FRACTION = 0.2
 # only teleports the picture.
 MAX_FRAME_STALL_S = 0.25
 
+#: How long the song stands still at a loop turn, in REAL seconds.
+#: *"Beim Üben mit Drill brauche ich 1,5 Sekunden Pause, wenn der Loop wieder
+#: auf Anfang springt."* -- and then, once it was in: *"Auch beim Loopen
+#: brauche ich 1,5 Sekunden Pause."* So it belongs to the LOOP and not to the
+#: drill, which is why it lives here rather than in `drill.py`: the hand has
+#: to come off the last note of the passage and back to the first fret of it,
+#: and that is true of any loop a passage is practised in. Real seconds,
+#: because what it is for is a hand moving, and a hand does not get slower
+#: because the practice speed did.
+LOOP_BREATH_S = 1.5
+
+#: Coming back from a pause, the song gives a few onsets back and stands
+#: still for a moment before it starts again. *"Nach Pause beim wieder
+#: Anlaufen 3 Anschlaege zurueck und 1 Sekunde einzaehlen."*
+#:
+#: Onsets rather than written notes: one power chord is three written notes
+#: on one stroke, so three notes back would be a third of a second and three
+#: strokes back is about a second of music -- which is what a player means by
+#: three notes.
+PAUSE_REWIND_ONSETS = 3
+#: Silent, and one second of real time: the picture stands still with a
+#: countdown on it, the way a loop turn already does. No clicks -- a count-in
+#: worth hearing is counted in BEATS, and one second at 170 BPM is 2.8 of
+#: them, which is not a bar anybody can count.
+PAUSE_COUNT_IN_S = 1.0
+#: The playhead lands this far BEFORE the onset it rewound to, and the reason
+#: is measured rather than felt. Landing on the onset means the note is due
+#: the instant the countdown ends -- and this player's own strikes run 13 to
+#: 90 ms ahead of the written note, so the first one would be struck while
+#: the picture was still held, where strikes are DROPPED. A quarter of a
+#: second clears the hit window (150 ms by default) and gives the hand a
+#: moving target to come in on.
+PAUSE_REWIND_LEAD_MS = 250.0
+
+#: The track picker's geometry. See track_menu_box.
+TRACK_MENU_ROW_H = 28
+TRACK_MENU_MIN_WIDTH = 300
+TRACK_MENU_NOTE_H = 22
+
+#: The most the pipeline term of the late window may grow to. Measured on a
+#: real take: up to a 300 ms late window the furthest a strike ever reached
+#: was exactly `timing_window` (150 ms) -- so the window decides patience and
+#: nothing else. At 325 a strike credited a note 183 ms away and at 500 one
+#: 322 ms away, through the chord-sibling rule. That is leniency, and it is
+#: not what this term is for.
+MAX_PIPELINE_GRACE_MS = 300.0
+
 # When a recording is playing, IT is the clock and the picture is pulled to
 # it. Two numbers decide how that pull feels.
 #
@@ -400,17 +421,152 @@ MAX_FRAME_STALL_S = 0.25
 # creeping there over half a minute.
 SYNC_SNAP_MS = 1500.0
 # Otherwise the picture may be corrected by at most this fraction of the time
-# that really passed, so it is never seen to jump. The mismatch being chased
-# is about 1 %, so five times that is plenty of authority, and pygame's
-# get_pos() moves in buffer-sized steps -- the slew limit is what smooths
-# those into a scroll nobody can see move.
-SYNC_PULL_FRACTION = 0.05
+# that really passed, so it is never seen to jump. pygame's get_pos() moves
+# in buffer-sized steps, and the slew limit is what smooths those into a
+# scroll nobody can see move.
+#
+# 5 % for a year, on the argument that the mismatch being chased is about
+# 1 % so five times that is plenty. That is true of a band drifting and
+# false of a tab whose grid disagrees with the recording: on Trans-Siberian
+# Orchestra's "Carol Of The Bells" the written intro runs 7.6 % fast against
+# the recording for ten bars, so the picture fell behind by the difference
+# for the whole of it and the error ACCUMULATED -- +1 ms at 5 s, -513 at 32,
+# -1245 at 35, and back to 1 ms from 50 s on, which is where the player's
+# "about a second behind, and in sync on the second run" comes from. A seek
+# re-places the recording at `recording_at(song)` exactly, so it zeroes what
+# had accumulated; nothing settles down.
+#
+# What it costs is a frame's worth of extra scroll: 15 % of 16.7 ms is 2.5 ms
+# of song time, which at this app's scroll speeds is about one pixel. What it
+# buys, simulated over the player's own stored maps: that song 1498 -> 114 ms
+# (with the made-map bounds), Born To Be My Baby 62 -> 2, I'd Die For You
+# 2 -> 1, and Godsmack -- whose map is the known-bad staircase -- unchanged
+# at 3 snaps either way. A bad map is not made worse by tracking it faster.
+SYNC_PULL_FRACTION = 0.15
 
-# How far apart the two sync points must be. The offset is dialled in 10 ms
-# steps, so one keypress over a short span is a large speed error: over 30 s
-# it is 0.03 %, against the ~1 % the correction is for; over 5 s it would be
-# 0.2 %. The start and the end of the song are what this wants.
-MIN_SYNC_SPAN_MS = 30_000.0
+# The INPUT device has a clock of its own too, and it is not the same one the
+# song runs on. A strike is stamped from the ring buffer's sample counter
+# (`written / sample_rate`); the song advances on `perf_counter`. Measured on
+# the player's own Shinedown run, over a 60 s stretch with no anchor and no
+# recording pull in it: the sample counter advanced 60 070 ms while the song
+# clock advanced 60 436 ms -- **0.61 % apart**, about 6 ms of lag per second
+# of playing.
+#
+# That is enough to lose a song. `_late_window_ms` + `timing_window` gave a
+# 630 ms budget on that run; each block started at the designed ~430 ms and
+# crossed 630 after about a minute, and from there every strike arrived to
+# find its note already swept to MISS. Bars 60-67 read 718-860 ms and went
+# almost entirely red; bars 68-71, right after a re-anchor reset it to 393,
+# went almost entirely green. Same playing, same detector.
+#
+# The app cannot make a sound card keep the wall clock, so it tracks it --
+# the same answer `_follow_recording` gives for the output side, and for the
+# same reason. Nothing visible moves: the offset only decides where a strike
+# lands, so this costs no scroll and no frame.
+#
+# Slack first, because the error is quantised. `elapsed_ms()` advances one
+# delivery block at a time while the song clock moves smoothly, so the error
+# carries a sawtooth of about one block. Chasing that would inject the
+# quantisation back as jitter. Twice a block is under the smallest thing that
+# matters here (a 200 ms hit window) and the real drift crosses it in four
+# seconds.
+#
+# A FLOOR now rather than the whole answer, because the block is not a
+# constant: this was fitted against 512 samples at 44.1 kHz (11.6 ms), and on
+# the player's Mac PortAudio handed over about 100 ms at a time -- nine
+# blocks at once. At 25 ms against a 100 ms sawtooth the loop chased the
+# quantisation for the whole song: `audio_clock_pulled_ms 6250`, worst error
+# 78 ms, injected into the one offset every strike is stamped against. The
+# strike's own stamp is exact whenever it arrives, so there was nothing there
+# to correct.
+AUDIO_CLOCK_SLACK_MS = 25.0
+#: ...and in blocks, which is the quantity it was always about. Both of these
+#: are multiples rather than milliseconds so a device that hands over more at
+#: once widens them with it; the millisecond constants stay as floors, so the
+#: machine this was fitted on is unchanged to the millisecond.
+AUDIO_CLOCK_SLACK_BLOCKS = 2.0
+AUDIO_CLOCK_GAP_SLACK_BLOCKS = 4.0
+# And then it may be corrected by at most this fraction of the time that
+# really passed. 10 % is sixteen times the 0.61 % being chased -- so an error
+# that has already accumulated is gone in a few seconds -- and at 60 fps it
+# is 1.7 ms a frame, well under the one callback block the measurement is
+# quantised to. That is the whole argument, and it stands on its own: this
+# was first justified as "more generous than SYNC_PULL_FRACTION", which is
+# no longer true (that pull was later raised to 15 %) and was never load
+# bearing -- the two are fitted against different measurements and neither
+# bounds the other.
+AUDIO_CLOCK_PULL_FRACTION = 0.10
+#: A frame whose two clocks disagree by more than this about how long the
+#: frame was did not measure a frame -- it measured a GAP. The sample counter
+#: advances one callback block at a time (11.6 ms at 44.1 kHz and a 512 hop)
+#: while the song clock moves smoothly, so a real reading is out by about one
+#: block; a device drifting even 10 % is out by 1.7 ms on a 17 ms frame.
+#: Anything past this spans something the loop never saw, and counting it is
+#: how `audio_clock_ratio` came to report a 7.6 %/s drifting device on a run
+#: whose own control says the clocks agreed throughout.
+#:
+#: And a FLOOR, for the reason above: at 50 ms against a 100 ms delivery
+#: block this filter rejected exactly the frames where audio ARRIVED (100
+#: against a 17 ms frame) and kept the four frames where none did (0 against
+#: 17), so the ratio was built from the frames that carry no information.
+#: That is how one run came to report `audio_clock_ratio 11.5813` -- a ring
+#: supposedly delivering 9.6 s of audio over 111 s of song, on a run with
+#: `dropped_buffers 0` and 492 strikes heard. The count of rejected frames
+#: was the tell and the measurement: 1367 over 137 s is ten a second, which
+#: is the block, and `worst_note_backlog 9` is the same number from the other
+#: side.
+AUDIO_CLOCK_GAP_SLACK_MS = 50.0
+
+# How much of a correction's own value a neighbouring correction is allowed
+# to demand -- `SyncMap`'s own rate clamp, in the one place a keypress can
+# run into it. Not a constant of its own: the bound IS the clamp, so this is
+# the clamp read rather than a number fitted beside it.
+CORRECTION_BEND = syncmap.MAX_RATE - 1.0
+
+# How many per-section rates the panel lists before it gives the range
+# instead. A measured map has 40 to 150 points; eight figures fit a line and
+# a hundred and fifty do not, and a line drawn wider than the screen is
+# centred, so both ends go.
+MAX_SECTIONS_SHOWN = 8
+
+
+def _sync_fits(report) -> bool:
+    """Whether a measurement produced a map worth storing.
+
+    The same test `_take_auto_sync` applies before it writes anything, said
+    once so the fallback cannot disagree with the storing about what
+    counts as having worked.
+    """
+    return bool(report.get("readable")) and len(report.get("points") or []) >= 2
+
+
+def _replaces_correction(stored, here) -> bool:
+    """Whether a new correction takes the place of a stored one.
+
+    Only where keeping both would stop the NEW one being honoured. Between
+    two corrections `SyncMap` bends the curve by at most `syncmap.MAX_RATE`,
+    so a pair demanding more than `CORRECTION_BEND` of the gap is not two
+    readings -- it is one the map cannot express, and the player's newest is
+    the one to keep. Anything inside that bound is two residuals the map
+    carries happily, so both stay.
+
+    Derived rather than fitted: it is the clamp the evaluation already
+    applies, asked before the fact instead of after.
+
+    **It was a 30-second span for a day, and that cost the player an
+    evening.** The span came in from the days when two hand points WERE the
+    whole correction and the rate between them was the whole answer -- there
+    a pair five seconds apart implied any speed at all. On a layer sitting
+    over a map that already carries the rate it has no argument left, and
+    measured it is brutal: five corrections at 10, 20, 30, 40 and 50 s
+    collapse to **one**, the last pressed. That is *"da waren jetzt aber
+    viele Korrekturen in der ersten Minute noetig"* -- each press deleting
+    the one before it, with `mp3_corrections 1` in the log to show for a
+    minute of work.
+    """
+    gap = abs(stored[0] - here[0])
+    return abs(stored[1] - here[1]) >= CORRECTION_BEND * gap
+
 
 # How many rows of music the page view shows at once, and how wide its
 # playhead is drawn. Two rows because that is what a reader uses -- the one
@@ -453,8 +609,11 @@ LEAD_IN_DIM_START = 0.18
 TAB_GLIDE_S = 0.25
 TAB_GLIDE_SNAP_PX = 1200.0
 # Air between the last line of the HUD and the top of the music. The margin
-# itself is measured -- see _hud_top_used.
-TAB_TOP_GAP = 26
+# itself is measured -- see _hud_top_used. Fourteen px of it went back into
+# the music: *"Mach die vertikalen Abstaende enger, damit alles groesser
+# wird."* The HUD above it has a ground of its own nowhere, so the gap is
+# the only thing keeping the two apart and twelve is enough to do it.
+TAB_TOP_GAP = 12
 
 # The three ways this screen can draw one song. Not three screens: the clock,
 # the keys, the matcher and the offsets are the same in all of them, and this
@@ -466,9 +625,10 @@ VIEW_SHORT = {"standard": "Standard", "hybrid": "Hybrid", "tab": "Tab page"}
 # What each sync source is called on screen. The words say what will HAPPEN
 # when Ctrl+S is pressed, not what the setting is named in the file.
 SYNC_SOURCE_WORDS = {
-    "auto": "listen, then Songsterr if that fails",
+    "auto": "Songsterr's bar map, then listen if it does not fit",
     "listen": "listen only",
     "songsterr": "Songsterr's bar map only",
+    "downbeats": "track the recording's own bar lines (slow, once per song)",
     "hand": "by hand only — Ctrl+S does nothing",
 }
 # How many tunings the one-line strip offers, and how far either side of the
@@ -516,10 +676,14 @@ NUT_RADIUS_FRACTION = 0.40
 SHEET_SNAP_ROWS = 3.0
 # How dark a string's core is against its highlight, on the sheet.
 SHEET_STRING_CORE = 0.62
-# The grip cards, a tenth smaller than they were drawn on the scrolling
-# board. They sit in the corner the music now reaches into, and a tenth is
-# what the player asked for after seeing them over the top string.
-CHORD_CARD_SCALE = 0.9
+# The grip cards. They sit in the corner the music now reaches into, and
+# what they cost there is MEASURED: on a 1920x1080 hybrid view the band they
+# take is 112 px of the 905 the music has, which with the chord names' own
+# taller strip made the head 21 % smaller and put half again as many notes
+# on screen the moment Shift+C was pressed -- *"gleich viele Noten Platz
+# finden und nicht mehr, weil alles kleiner wird"*. A tenth off was the
+# first answer and 15 % is the player's.
+CHORD_CARD_SCALE = 0.765
 # Clear space a chord name needs after it on the sheet before the next one
 # may be drawn. Below this the two read as one word.
 SHEET_NAME_GAP = 10
@@ -535,6 +699,16 @@ _TAB_VERDICT_COLOURS = {
     MatchType.HIT: "feedback_hit",
     MatchType.CLOSE: "feedback_close",
     MatchType.MISS: "feedback_miss",
+}
+
+# The same three verdicts, as the one character a stored run keeps per note.
+# Two maps of one thing, which this project normally refuses -- but they are
+# maps to different alphabets and neither can be derived from the other; a
+# colour cannot be written to disk and a letter cannot be blitted.
+_RUN_VERDICT = {
+    MatchType.HIT: "hit",
+    MatchType.CLOSE: "close",
+    MatchType.MISS: "miss",
 }
 
 # How long seeks have to stop arriving before the recording follows them.
@@ -807,54 +981,6 @@ def clear_font_cache() -> None:
     _BLOCK_CACHE.clear()
 
 
-def shift_held(event) -> bool:
-    """Was SHIFT down for this key press -- however the keyboard says so.
-
-    Three signals, because one was not enough on the player's machine: a key
-    arrived carrying a capital letter with no shift bit in `event.mod` at
-    all, and the shortcut fell through to its unshifted twin. The event's own
-    modifiers are the normal answer, the live keyboard state catches a stale
-    one, and the CHARACTER catches the rest -- a capital letter is what was
-    typed, whatever the layout did to say it.
-
-    `pygame.key.get_mods()` needs the video system and raises without it, so
-    it is guarded: a key handler that can raise takes the app down with it.
-    """
-    if getattr(event, "mod", 0) & pygame.KMOD_SHIFT:
-        return True
-    try:
-        if pygame.key.get_mods() & pygame.KMOD_SHIFT:
-            return True
-    except pygame.error:
-        pass
-    letter = getattr(event, "unicode", "") or ""
-    return len(letter) == 1 and letter.isalpha() and letter.isupper()
-
-
-def _wrap_on_bars(line: str, font, width: int) -> list[str]:
-    """Break one footer line into as many as it takes to fit `width`.
-
-    At the "|" the entries already carry, so a shortcut is never split down
-    the middle. A single entry wider than the screen is left alone -- there
-    is nothing to be done about it here, and shortening the text is a
-    decision for whoever wrote it.
-    """
-    if font.size(line)[0] <= width:
-        return [line]
-    out: list[str] = []
-    current = ""
-    for part in line.split("|"):
-        candidate = part if not current else f"{current}|{part}"
-        if current and font.size(candidate)[0] > width:
-            out.append(current.strip())
-            current = part
-        else:
-            current = candidate
-    if current.strip():
-        out.append(current.strip())
-    return out or [line]
-
-
 def format_time(ms: float) -> str:
     """Format milliseconds as M:SS."""
     total_seconds = max(0, int(ms / 1000))
@@ -931,6 +1057,20 @@ def _clock_text(ms: float) -> str:
     return f"{total // 60}:{total % 60:02d}"
 
 
+def _gap_text(ms: float) -> str:
+    """How far outside the measured span, in the unit it is read in.
+
+    Seconds up to a minute, then minutes and seconds -- the same rule as
+    `_offset_text`, and for the same reason: "94 s" is not something
+    anybody checks against a transport.
+    """
+    size = max(0.0, ms)
+    if size < 60_000:
+        return f"{size / 1000:.0f} s"
+    total = int(size // 1000)
+    return f"{total // 60}:{total % 60:02d} min"
+
+
 def _offset_text(ms: float) -> str:
     """A backing offset in the unit it is actually judged in.
 
@@ -945,6 +1085,52 @@ def _offset_text(ms: float) -> str:
     if size < 60_000:
         return f"{sign}{size / 1000:.2f} s"
     return f"{sign}{int(size // 60_000)}:{size % 60_000 / 1000:04.1f} min"
+
+
+def _countdown_text(seconds: float) -> str:
+    """How long a measurement has left, in the unit it is read in.
+
+    Seconds under a minute, because "0:43" for a wait of that size is more
+    digits than information. Minutes and seconds above it, because "75 s" is
+    a number a player has to convert before it means anything -- and the
+    downbeat tracker's whole run is 40 to 75 seconds, which straddles that.
+    """
+    seconds = max(0.0, float(seconds))
+    if seconds < 60.0:
+        return f"{seconds:.0f} s"
+    return f"{int(seconds // 60)}:{int(seconds % 60):02d}"
+
+
+#: The chord ladder Shift+C walks. Nothing, the blocks that say which notes
+#: are one grip, and the grip cards on top of them.
+CHORD_OFF, CHORD_BLOCKS, CHORD_CARDS = 0, 1, 2
+CHORD_LEVEL_NAMES = {CHORD_OFF: "off",
+                     CHORD_BLOCKS: "blocks only",
+                     CHORD_CARDS: "grips and blocks"}
+
+
+def chord_level(value) -> int:
+    """What a stored chord-view setting means, whether bool or int.
+
+    It was a bool for as long as the blocks could not be switched off, and
+    `True` then meant "the cards as well". So `True` is the top of the ladder
+    and `False` is the MIDDLE rung rather than the bottom -- the state it
+    really named. Reading it as 1 and 0 would quietly take the blocks away
+    from everyone who had the cards off, which is nearly everyone.
+    """
+    if isinstance(value, bool):
+        return CHORD_CARDS if value else CHORD_BLOCKS
+    try:
+        return max(CHORD_OFF, min(CHORD_CARDS, int(value)))
+    except (TypeError, ValueError):
+        return CHORD_BLOCKS
+
+
+#: Speed sections named on the completion screen before the rest are
+#: counted rather than listed. Two is the ordinary case; a run with a dozen
+#: is somebody walking the key, and a dozen lines would push the block off
+#: the screen -- which is the fault that overlay has been fixed for once.
+MAX_SPEED_LINES = 4
 
 
 @dataclass
@@ -964,28 +1150,73 @@ class _Layout:
     lane_top: float = float(LANE_TOP_MARGIN)
 
 
-def _technique_flags(note) -> str:
-    """What the tab asks for at this note, in one field.
 
-    One letter each, so a whole song's techniques fit in a column: b bend,
-    s slide, h hammer-on or pull-off, d dead note, p palm mute, l let ring.
-    A dash where the tab asks for nothing, because an empty cell in a
-    tab-separated table is a column that has gone missing.
+
+def track_menu_box(row_widths: list, rows: int) -> tuple[int, int]:
+    """How big the track picker is, from the rows alone.
+
+    **Deliberately blind to the merge line.** Pressing M adds a sentence
+    under the list, and a panel sized from what it DRAWS would then grow
+    under the cursor -- the feedback loop `test_a_second_frame_lays_nothing_out`
+    caught when bars-per-row went into the footer, one screen along. The room
+    for that line is always there, so the list never moves.
     """
-    flags = ""
-    if note.bend:
-        flags += "b"
-    if note.slide_to_next or note.slide_in or note.slide_out:
-        flags += "s"
-    if note.hammer_to_next:
-        flags += "h"
-    if note.dead:
-        flags += "d"
-    if note.palm_mute:
-        flags += "p"
-    if getattr(note, "let_ring", False):
-        flags += "l"
-    return flags or "-"
+    width = max(list(row_widths) + [TRACK_MENU_MIN_WIDTH]) + 56
+    return width, TRACK_MENU_ROW_H * rows + 52 + TRACK_MENU_NOTE_H
+
+
+HELP_COLUMNS = 3
+HELP_TOP_PX = 56
+HELP_BOTTOM_PAD_PX = 30
+HELP_HEADING_PX = 24
+HELP_BLOCK_GAP_PX = 8
+HELP_STEP_PX = {"body": 20, "small": 17}
+
+
+def help_block_height(items: int, size: str) -> int:
+    """How tall one help block is: heading, its lines, and the gap after it."""
+    return HELP_HEADING_PX + HELP_STEP_PX[size] * items + HELP_BLOCK_GAP_PX
+
+
+def help_page_layout(heights: list[int], top: int, bottom: int,
+                     columns: int = HELP_COLUMNS) -> list[list[tuple[int, int, int]]]:
+    """Which help block goes on which page, in which column, at what y.
+
+    Three columns held everything the day they were fitted, and then the
+    page grew: at the default 1280x720 window three whole sections --
+    "What you see", "Sound and scoring" and the entire sync block -- were
+    drawn from y=581 to y=1425 against a bottom edge of 690. They were
+    rendered, off the screen, with nothing on the page to say so, which is
+    exactly the fault this project keeps writing up: a feature that cannot
+    be seen is indistinguishable from one that is not there. It cost the
+    player a round trip asking which key resets the audio, on a page that
+    documents it.
+
+    So a full third column starts a PAGE rather than running off the edge.
+    Returns one list per page of (block index, column index, y).
+
+    Whole blocks move, never halves of one -- a heading stranded at the
+    foot of a column with its list carrying on elsewhere reads as two
+    unrelated things. A block taller than a whole column is drawn anyway,
+    at the top of one: shortening it is a decision for whoever wrote it,
+    the same answer the footer gives a single entry wider than the screen.
+    """
+    pages: list[list[tuple[int, int, int]]] = []
+    page: list[tuple[int, int, int]] = []
+    col, y = 0, top
+    for index, need in enumerate(heights):
+        if y + need > bottom and y > top:
+            col += 1
+            if col >= columns:
+                pages.append(page)
+                page = []
+                col = 0
+            y = top
+        page.append((index, col, y))
+        y += need
+    if page:
+        pages.append(page)
+    return pages
 
 
 class PlayingScreen:
@@ -999,6 +1230,13 @@ class PlayingScreen:
                  song_key: str = "", song_path: str = "",
                  transpose: int = 0):
         self._timeline = timeline
+        #: The song as it was WRITTEN. The same object unless this is the
+        #: easier reading (Q), where `_timeline` holds a subset of these
+        #: notes and this holds all of them. Every run of this song is
+        #: recorded against THIS list, whichever reading was played: a
+        #: verdict string is one character per note, and two readings
+        #: counted separately would be two histories of one song.
+        self._written_timeline = timeline
         self._visible_beats = visible_beats
         self._hit_zone_fraction = hit_zone_fraction
         self._config = config or Config()
@@ -1011,6 +1249,13 @@ class PlayingScreen:
         getter = getattr(self._config, "tempo_factor_for", None)
         self._tempo_factor = (getter(song_key) if getter
                               else max(0.5, min(1.0, self._config.tempo_factor)))
+        # And where in the SONG each speed was in force. A run played at two
+        # speeds is two runs as far as reading it goes -- *"ich habe in der
+        # Mitte das Tempo von 90 % auf 100 % geaendert"* -- and one
+        # percentage over both is the average of a passage that worked and
+        # one that did not. `(start_ms, factor)`, in song order.
+        self._tempo_spans: list[tuple[float, float]] = [(0.0,
+                                                         self._tempo_factor)]
 
         # Where the audio clock and the song clock were last agreed to be the
         # same moment. A strike is stamped in recorded time, which runs at
@@ -1021,6 +1266,25 @@ class PlayingScreen:
         # for the rest of the song and cannot be corrected by K.
         self._audio_anchor_ms: float = 0.0       # audio clock at the anchor
         self._audio_anchor_song_ms: float = 0.0  # song clock at the anchor
+        # What the two clocks did between frames, and what tracking them
+        # cost. Never reset by a seek or a loop: the question is what the
+        # DEVICE did over the whole sitting.
+        self._audio_clock_song_ms: float = 0.0
+        self._audio_clock_heard_ms: float = 0.0
+        self._audio_clock_pulled_ms: float = 0.0
+        self._audio_clock_worst_ms: float = 0.0
+        self._audio_clock_last_heard: float | None = None
+        #: Frames thrown out by AUDIO_CLOCK_GAP_SLACK_MS. A ratio built from
+        #: nothing is not a reading, so the log prints this beside it.
+        self._audio_clock_gaps: int = 0
+        # An anchor asked for, not yet taken. It is taken on the next frame,
+        # where the two clocks really do describe the same instant -- see
+        # _apply_audio_anchor.
+        self._reanchor_due: bool = False
+        # What every anchor this run did: (song_ms, new offset, how far it
+        # moved). A value that is re-rolled at every seek cannot be debugged
+        # from the one printed at the end.
+        self._anchor_moves: list[tuple[float, float, float]] = []
 
         self._playback_ms: float = 0.0
         self._playing = False
@@ -1047,6 +1311,19 @@ class PlayingScreen:
 
         # Audio matching
         self._audio_capture = None  # AudioCapture, created on demand
+        #: The passage being walked up the drill's ladder, or None.
+        self._drill: drill_mod.Drill | None = None
+        #: Real seconds left of the drill's breath at the top of a passage.
+        #: Zero when nothing is being held.
+        self._breath_s: float = 0.0
+        #: Did a seek choose the current position, with nothing played
+        #: since? Then a pause does not rewind off it -- see
+        #: `_rewind_for_pause`. Set by `seek` AND by the rewind's own
+        #: landing (which is the app choosing a spot in the same sense),
+        #: spent by a strike.
+        self._position_chosen: bool = False
+        #: How many times the pause rewind fired, for the run log.
+        self._pause_rewinds: int = 0
         self._matcher: NoteMatcher | None = None
         self._feedback = FeedbackRenderer()
         self._audio_enabled = True
@@ -1088,8 +1365,25 @@ class PlayingScreen:
         # tempo change, which the matcher's own counters do not -- it is reset
         # by all three.
         self._session_started = practice_log.now_iso()
+        # When the run now being played BEGAN, in the runs file's own format.
+        # Not the moment it is written: a run banked when the song is left
+        # carries a timestamp minutes after the playing it describes, and a
+        # player looking for "the one at half eight" would not find it.
+        self._run_started = runs.now_iso()
+        # What the last run BANKED this sitting said, so leaving does not
+        # store a second copy of a run already kept.
+        self._run_stored: str | None = None
+        # The statistics at the moment the song was FINISHED. A seek off the
+        # end clears `_song_completed` -- which is right for the completion
+        # screen and wrong for the diary, because finishing a song and then
+        # going back to practise a passage is the normal thing to do and used
+        # to write `accuracy: null` for an evening that had just scored 84 %.
+        self._finished_stats: dict | None = None
         self._session_seconds = 0.0
         self._session_strikes = 0
+        #: Song-time of every strike this run, for `played.score`. A float
+        #: each, a few hundred a song.
+        self._heard_at: list[float] = []
         self._session_written = False
         self._song_key = song_key
         # Where the tab came from. Only the auto-sync wants it,
@@ -1126,6 +1420,11 @@ class PlayingScreen:
         self._mp3_note: str = ""
         # When the recording first fell behind, or None while it is keeping up.
         self._mp3_stuck_since_ms: float | None = None
+        # Whether the recording's own position is really moving. See
+        # MP3_STALL_WINDOW_MS. Innocent until a whole window says otherwise.
+        self._mp3_not_advancing = False
+        self._mp3_stall_heard_ms: float | None = None
+        self._mp3_stall_real_s = 0.0
         # Practice speed below full needs a stretched copy of the recording,
         # which takes seconds to make. It is built on a thread and swapped in
         # when it is ready: the app must not freeze on a tempo key.
@@ -1147,6 +1446,19 @@ class PlayingScreen:
         # answer it -- a pitch shift leaves the length exactly alone, which
         # is the whole point of it.
         self._mp3_loaded_source_transpose: int = 0
+        # And which ENGINE built it. Nothing else can say: both engines are
+        # asked for the same length and both deliver it to the sample, which
+        # is the whole point of them -- so a copy from the other engine looks
+        # like a fit on every other test. The cache on disk has it right
+        # (`timestretch.cache_name` hashes the engine); it is this screen's
+        # own memo that would not, which is exactly what went wrong for the
+        # transpose once already.
+        self._mp3_loaded_engine: str = timestretch.DEFAULT_ENGINE
+        # When the running build started, so the HUD can show a number that
+        # MOVES while nothing can report a fraction. Signalsmith is one
+        # opaque call, so its percentage would stand at 0 % for six to ten
+        # seconds -- which is what a frozen app looks like.
+        self._mp3_stretch_since = 0.0
         # The first of the two places the player lines the recording up at,
         # as (song ms, offset ms). Not remembered across songs: it describes
         # one act of syncing, not a setting.
@@ -1156,6 +1468,7 @@ class PlayingScreen:
         # the player is navigating a four-minute song between the two points
         # and an expiring note is gone long before the second one is set.
         self._sync_lines: list[str] = []
+        self._key_gaps: list = []
         # How far the picture ever had to be pulled to stay with the
         # recording, and whether the recording ever led at all. A percentage
         # cannot be debugged and neither can a sync: these two say whether
@@ -1173,7 +1486,14 @@ class PlayingScreen:
         # song is a couple of seconds of arithmetic, and seconds in the game
         # loop is a frozen app -- a bill this project has paid three times.
         self._auto_sync_thread: threading.Thread | None = None
-        self._auto_sync_progress: tuple[float, str] = (0.0, "")
+        # (fraction, what, seconds left, when that was said). The clock is
+        # stored with it so the line can TICK: the downbeat tracker's last
+        # stage is one opaque call of twenty-odd seconds, and a number that
+        # stands still through it is what a frozen app looks like. Zero
+        # seconds means "no forecast", which is every other source -- their
+        # tail is a second or two and a countdown would be noise.
+        self._auto_sync_progress: tuple[float, str, float | None, float] = (
+            0.0, "", 0.0, 0.0)
         self._auto_sync_result: tuple | None = None
         # The engraved page view. Asked for on one frame and started on the
         # next, so the "engraving..." line is really on screen before the
@@ -1186,18 +1506,25 @@ class PlayingScreen:
         self._view: str = (getattr(config, "default_view", "standard")
                            if getattr(config, "default_view", "standard")
                            in VIEWS else "standard")
-        # The chord extension: the two grip cards AND the blocks that say
-        # which notes are one chord. ONE switch, because it is one idea --
-        # "show me the chords" -- and two keys for two halves of an answer
-        # is how a panel ends up with settings nobody can find. Off by
-        # default: it is an extension to the normal view, not the view.
-        self._chord_mode: bool = bool(getattr(config, "chord_view", False))
+        # The chord extension, as a LADDER rather than two switches: the
+        # blocks that say which notes are one grip, and the two grip cards
+        # on top of them. Two booleans would have four states, three of them
+        # meaningful and the fourth the bug that gets shipped -- the reason
+        # `_tab_mode` is a property over `_view` and not a flag of its own.
+        self._chord_level: int = chord_level(getattr(config, "chord_view",
+                                                     CHORD_BLOCKS))
+        #: The window the frames were drawn at, for the run log.
+        self._frame_size: tuple[int, int] = (0, 0)
         self._chord_shapes: list = []
+        #: Which grip sits at each moment, keyed by the rounded
+        #: timestamp both block paths group on. Built with the rest.
+        self._chord_shape_at: dict = {}
         # (rest starts, next note) for every stretch of the song with
         # nothing to play on THIS track. Built once per song, because it
         # is a walk over every note and this display has been bitten
         # twice by work that looked cheap until it ran once a frame.
         self._rests: list[tuple[float, float]] = []
+        self._last_onset_ms: float | None = None
         self._tab_engraving = None
         self._tab_due: bool = self._view == "tab"
         self._tab_error: str = ""
@@ -1223,17 +1550,71 @@ class PlayingScreen:
         # is exactly the loop this display has had to move out of a frame
         # three times.
         self._sheet_rows: list = []
+        # (top, room, pad, pitch, scroll, first row, rows showing,
+        # rows) of the last hybrid frame -- what a click is read
+        # against. None until one has been drawn.
+        self._sheet_hit: tuple | None = None
         self._sheet_next: dict = {}
         self._sheet_key: tuple = ()
+        # How wide a head is drawn here. Not its height -- see
+        # `sheet.head_width_for`, and `_sheet_layout` is the only writer.
+        self._sheet_head_w: float = sheet.MIN_HEAD_PX
         self._sheet_zoom: int = sheet.ZOOM_DEFAULT
         self._sheet_scroll: float = 0.0
         self._sheet_glide_from: float = 0.0
         self._sheet_glide_to: float = 0.0
         self._sheet_glide_at: float = 0.0
+        # The strip along the bottom. The miniature is built ONCE per song
+        # and size into a surface and blitted after that -- the page view
+        # learnt the hard way what a loop over every note costs in a frame
+        # (12.4 ms against a 16.7 ms budget). Only two things move: the
+        # marker, and one dot when a note is judged.
+        #
+        # `_strip_marks` is the verdicts, drawn onto their own transparent
+        # layer as they SETTLE, so a note is painted once and never looked at
+        # again. `_strip_settled_ms` is how far along the song that has got.
+        self._strip_base: pygame.Surface | None = None
+        self._strip_base_key: tuple = ()
+        self._strip_marks: pygame.Surface | None = None
+        self._strip_settled_ms: float = 0.0
+        self._strip_from_ms: float = 0.0
+        self._strip_epoch: int = -1
+        # Dragging the marker. The seek is what costs -- every one of them
+        # decodes the recording up to that point -- so a drag moves the
+        # marker and the song moves once, when the button comes up.
+        self._strip_drag: bool = False
+        self._strip_preview_ms: float | None = None
+        # The right button draws a LOOP across the strip. The left one is
+        # already spooling, and a modifier would want a hand the player does
+        # not have free -- *"koennte ich das mit der Maus markieren (wie loop
+        # beim spielen) und dann spielen klicken"*.
+        self._strip_loop_from: float | None = None
+        self._strip_loop_to: float | None = None
+
+        # Several runs of this song, side by side. A MODE of this screen and
+        # not a screen of its own: the timeline, the loop, the clock and the
+        # seek are all here, and a comparison with its own would be a second
+        # answer to where the song is.
+        self._stats = StatsOverlay(self, _get_font)
+        # Where the button that opens it came out. Recorded by the drawing
+        # rather than computed twice, because it is right-aligned against a
+        # clock whose width changes with the song -- and because it cannot be
+        # clicked before it has been on screen.
+        self._stats_button: pygame.Rect | None = None
+        #: Where every underlined key word landed this frame. Rebuilt by the
+        #: drawing, read by the mouse -- one answer, so a click cannot land on
+        #: the neighbour of the word under the pointer.
+        self._links = clickable.Links()
         # Whether the sync panel is open. Everything about lining sound up
         # against the notes lives in it, and none of it is needed while
         # playing -- which is what the screen is for.
         self._show_sync: bool = False
+        #: The cached bar map's own video, read once per song. None means
+        #: "not asked yet" and "" means "nothing to say" -- the panel is
+        #: drawn every frame while it is open, and this costs a disk read.
+        self._source_video: str | None = None
+        self._source_video_link: str | None = None
+        self._silent_tail_read: tuple[float, int] | None | str = "unread"
         # Which page of how many the tab view last drew, so the footer can
         # say it without the drawing having to reach the footer. The page
         # number comes from the clock and not from the layout, so unlike
@@ -1251,7 +1632,7 @@ class PlayingScreen:
         # empty every time, so the player had no way to tell a synced song
         # from one nobody had touched. That is the "a feature that cannot be
         # seen working" fault, applied to the most expensive setting there is.
-        if self._mp3_anchors():
+        if self._mp3_anchors() or self._mp3_corrections():
             self._describe_sync()
         else:
             # *"Ich hätte gerne, dass das beim ersten Öffnen automatisch
@@ -1281,6 +1662,15 @@ class PlayingScreen:
         # The peak above decays on purpose; this one does not, because a gate
         # is judged against the whole run rather than the last two seconds.
         self._room_samples: deque[float] = deque(maxlen=ROOM_WINDOW)
+        # The quietest stretch found so far, and how many frames of
+        # not-playing audio it was chosen from. It only ever goes DOWN within
+        # a run, for the reason the automatic gate only ever comes down: a
+        # room that rose would raise the gate with it, and a gate that
+        # deletes a strike costs a note nothing downstream can recover, while
+        # one that sits under the room costs spurious onsets the confidence
+        # filter already throws away.
+        self._room_quiet_db: float | None = None
+        self._room_seen: int = 0
         self._loudest_db: float = SIGNAL_UNKNOWN_DB
         self._auto_gate: bool = bool(getattr(self._config.audio, "auto_gate", True))
         # Every level seen while the song ran, for the run log.
@@ -1301,6 +1691,15 @@ class PlayingScreen:
 
         # Help overlay
         self._show_help: bool = False
+        self._help_page: int = 0
+        #: Where each tuning of the HUD strip landed, and what pressing it
+        #: would transpose to. Rebuilt by the drawing and read by the mouse,
+        #: so the two cannot disagree about which word is where.
+        self._tuning_hits: list[tuple[pygame.Rect, int]] = []
+        #: What is typed into the help page's search, or None while the box
+        #: is shut. Empty string is a box that is open and empty, which is a
+        #: different state: the page then says what to type.
+        self._help_find: str | None = None
         self._show_timing: bool = False
         self._timing_export_note: str = ""
         self._run_log_note: str = ""
@@ -1335,6 +1734,20 @@ class PlayingScreen:
         # Track picker: [(index, label)], filled in by the app on load
         self._track_options: list[tuple[int, str]] = []
         self._track_index: int | None = None
+        # The tracks this song is played as, most important first, and what
+        # the picker has marked while it is open. Empty is the ordinary song.
+        self._merge_tracks: list[int] = []
+        self._merge_picked: list[int] = []
+        # Copies the picker is leaving out, mapped to the track they copy,
+        # and the names of every track in the file so the line can say
+        # which. See _duplicate_line.
+        self._hidden_tracks: dict[int, int] = {}
+        self._track_names: dict[int, str] = {}
+        # The easier reading, and what it would cost on THIS song. Both are
+        # told to the screen rather than worked out here: the arithmetic
+        # lives in tabs/simplify.py and the timeline arrives already made.
+        self._simplified: bool = False
+        self._simplify_drops: tuple[int, int] = (0, 0)
         self._track_menu_open: bool = False
         self._track_menu_cursor: int = 0
 
@@ -1377,6 +1790,26 @@ class PlayingScreen:
             self._recommendations = []
         self._playing = not self._playing
         if self._playing:
+            # A few onsets back, then stand still for a moment -- so coming
+            # out of a pause means coming in ON the beat rather than guessing
+            # where it is. Before everything else here, because every line
+            # below works from `_playback_ms`.
+            resumed_at = self._rewind_for_pause()
+            # Playing from HERE re-judges from here, and only from here. What
+            # is behind the playhead was already judged and is the record of
+            # the run -- the thing the player goes back to look at. A seek no
+            # longer throws it away; this is where it is spent, deliberately,
+            # because the notes ahead are about to be played again.
+            if self._matcher:
+                self._matcher.forget_from(max(0.0, self._playback_ms),
+                                          floor_until_ms=resumed_at)
+                # The strikes go with the verdicts, or a passage
+                # replayed would leave its old bars counted as played. The
+                # rewound stretch keeps both: it really was played, and its
+                # verdicts can now only improve.
+                self._forget_heard_from(
+                    max(0.0, resumed_at if resumed_at is not None
+                        else self._playback_ms))
             # Only start audio capture when past count-in. If the stream is
             # already open -- which after a pause it now is -- re-anchoring is
             # the whole of what resuming needs, and it does not touch the
@@ -1393,10 +1826,20 @@ class PlayingScreen:
                     player.seek(self._backing_ms(self._playback_ms))
             if self._mp3_player is not None and self._playback_ms >= 0:
                 if self._mp3_plays() and self._mp3_pending_seek_ms is None:
-                    if self._mp3_player.suspended:
+                    if self._mp3_player.suspended and resumed_at is None:
                         self._mp3_player.set_suspended(False)
                     else:
+                        # A rewind HAS to seek: unsuspending resumes the
+                        # recording where it stood, which is the position the
+                        # song just gave back. That is the one cost of this
+                        # feature -- a seek decodes the file up to that point,
+                        # where unsuspending costs nothing -- and it is why
+                        # `mp3_worst_seek_ms` is worth reading after it.
                         self._seek_mp3(self._mp3_ms(self._playback_ms))
+            if resumed_at is not None:
+                # Last: the hold suspends the backing again, so it has to
+                # come after the seek that put it in the right place.
+                self._hold_breath(PAUSE_COUNT_IN_S)
             # LAST, not first: opening a device or starting a recording can
             # take a moment, and the clock must start when the song does. Set
             # before them, that moment is charged to the song and the picture
@@ -1430,7 +1873,7 @@ class PlayingScreen:
         lands where the tab is drawn rather than near it.
         """
         now = self._playback_ms
-        if event.mod & pygame.KMOD_CTRL:
+        if ctrl_held(event):
             return now + direction * SEEK_SECTION_MS
         if shift_held(event):
             starts = [m.start_ms for m in self._timeline.measures]
@@ -1462,7 +1905,24 @@ class PlayingScreen:
         # stutter follows -- and a run log that cannot say how much spooling
         # a run contained cannot correlate anything with it.
         self._seeks += 1
+        # Going somewhere else ends the breath. Held, it would stand the song
+        # still at wherever the arrow key landed -- a key that looks dead.
+        if self._breath_s > 0.0:
+            self._release_breath()
+        was = self._playback_ms
         self._playback_ms = max(0.0, min(ms, self._timeline.duration_ms))
+        # The player picked this spot, so the pause rewind must not move them
+        # off it until they have PLAYED something here. `take_passage` lands a
+        # marked passage with the song paused at the loop start, and rewinding
+        # three onsets out of it on the next SPACE would be a key fighting the
+        # one that was just pressed; and spooling with an arrow key while the
+        # song runs is the same thing a frame later.
+        self._position_chosen = True
+        # Spooling FORWARD is not playing badly. The notes it jumps over were
+        # never in front of the player, so they stay unreached rather than
+        # being swept up as misses -- see `matcher.skip_to`.
+        if self._matcher is not None and self._playback_ms > was:
+            self._matcher.skip_to(self._playback_ms)
         # Reaching the last bar put the completion screen up and nothing took
         # it down again, so an arrow key moved the song under a picture that
         # went on showing the score -- the player had to leave and start over
@@ -1471,8 +1931,12 @@ class PlayingScreen:
         # completion screen; the run it scored has already been written.
         if self._song_completed and self._playback_ms < self._timeline.duration_ms:
             self._song_completed = False
-        if self._matcher:
-            self._matcher.reset()
+        # The verdicts STAY. Seeking used to reset the matcher, so going back
+        # to see how a passage was judged destroyed the answer on the way --
+        # which is what `hits 0` in a run log taken after spooling has always
+        # meant. They are spent by pressing play, and only from there
+        # forward. The feedback effects are animations and do go: they belong
+        # to a moment the song has left.
         self._feedback.reset()
         for player in self._midi_all():
             player.seek(self._backing_ms(self._playback_ms))
@@ -1490,8 +1954,18 @@ class PlayingScreen:
     def is_playing(self) -> bool:
         return self._playing
 
-    def set_tempo_factor(self, factor: float) -> None:
-        """Set tempo scaling factor, clamped to [0.5, 1.0] and rounded to nearest 0.05."""
+    def set_tempo_factor(self, factor: float, by_hand: bool = True) -> None:
+        """Set tempo scaling factor, clamped to [0.5, 1.0] and rounded to nearest 0.05.
+
+        `by_hand` is false only when the DRILL is moving the speed up its own
+        ladder. A hand on PgUp/PgDn ends the drill rather than fighting it:
+        an automatic that silently undoes what you just set by hand is worse
+        than one that was never offered -- the rule the automatic gate
+        already follows for X and C.
+        """
+        if by_hand and self._drill is not None and not self._drill.finished:
+            self._end_drill("Drill off — you set the speed yourself",
+                            restore=False)
         factor = max(0.5, min(1.0, factor))
         factor = round(factor * 20) / 20  # round to nearest 0.05
         self._tempo_factor = factor
@@ -1510,29 +1984,216 @@ class PlayingScreen:
         # silent until that copy is there rather than playing on at a speed
         # the song has left.
         self._update_mp3()
+        self._note_tempo_span(factor)
         if self._matcher:
-            self._matcher.reset()
+            # Same rule as playing: the speed changes what comes next, not
+            # what was already heard.
+            self._matcher.forget_from(max(0.0, self._playback_ms))
+            # The strikes go with the verdicts, or a passage
+            # replayed would leave its old bars counted as played.
+            self._forget_heard_from(max(0.0, self._playback_ms))
         self._feedback.reset()
 
     def _reanchor_audio_clock(self) -> None:
-        """Agree audio time and song time on the present moment.
+        """Ask for the two clocks to be agreed -- on the NEXT frame, not here.
 
-        Strikes already waiting in the queue were stamped before the change
-        and would be read with the new factor, so they are dropped: a handful
-        of strikes at the moment the speed is touched, against every strike
-        afterwards landing where it was played.
+        **Taken here, the anchor bakes in whatever happens between it and the
+        moment the song clock restarts**, and that is the fault this defers.
+        `elapsed_ms()` is the ring's sample counter, which runs in the
+        capture thread in real time; `_playback_ms` only moves when a frame
+        advances it. Pairing them at an arbitrary point in a seek or a resume
+        pairs "audio time NOW" with "song time as of the last frame", and the
+        difference is however long the slow work in between took.
+
+        Measured on the player's own run (Bad Omens, 112 seeks): the offset
+        was stable to +/-10 ms WITHIN each block -- that is the sync pull,
+        which carries the anchor correctly -- and jumped at every re-anchor.
+        The delay from a strike being stamped to the matcher seeing it came
+        out at **280 ms** in one block, **455** in the next and **16** in the
+        last. Sixteen is impossible: the onset collector alone waits 139 ms
+        before it emits anything. So the anchor was not measuring the
+        pipeline, it was measuring the seek.
+
+        Both signs appear, which is what named the mechanism:
+
+        - `toggle_play` anchors FIRST and starts the clock LAST (deliberately
+          -- the recording's seek must not be charged to the song), so the
+          resume work lands as extra lag: +168 ms at 2:14 on that run.
+        - `seek()` anchors LAST, after the recording has been seeked, and the
+          next frame then charges that same work to the song clock: -432 ms
+          at 3:46, which is how a 16 ms pipeline got printed.
+
+        At 409 ms (`hit_window` + `late_window`) the note is already swept to
+        MISS before its strike arrives, so the block at 455 ms scored 11 % of
+        its notes against 95 % for the block at 280.
+
+        The strikes in hand are still dropped here: they were stamped before
+        the change and belong to a moment the song has left.
         """
         if self._audio_capture is None or self._matcher is None:
             return
         self._audio_capture.get_notes()
         self._audio_capture.get_strike_windows()
+        self._reanchor_due = True
+
+    def _apply_audio_anchor(self) -> None:
+        """Pair the clocks, at the one instant both describe the present.
+
+        Called from `update()` after `_playback_ms` has been advanced for
+        this frame and before anything is matched against it. Nothing slow
+        sits between the two readings here, which is the whole point.
+        """
+        if not self._reanchor_due:
+            return
+        self._reanchor_due = False
+        if self._audio_capture is None or self._matcher is None:
+            return
+        # Whatever the device heard while the slow work was going on belongs
+        # to no moment in the song either.
+        self._audio_capture.get_notes()
+        self._audio_capture.get_strike_windows()
         self._audio_anchor_ms = self._audio_capture.elapsed_ms()
         self._audio_anchor_song_ms = self._playback_ms
+        was = self._matcher.audio_offset_ms
         self._matcher.audio_offset_ms = (
             self._audio_anchor_song_ms
             - self._audio_anchor_ms * self._tempo_factor
             + self._sync_offset_song_ms()
         )
+        self._anchor_moves.append((self._playback_ms,
+                                   self._matcher.audio_offset_ms,
+                                   self._matcher.audio_offset_ms - was))
+
+    def _pause_audio_clock(self) -> None:
+        """Forget where the device counter was, because the song clock stopped.
+
+        The device stays open through a pause, a count-in, a drill's breath
+        and a page being engraved, so its counter runs on while the song's
+        does not. The gap is not time the song spent, and the next frame must
+        not be handed it.
+        """
+        self._audio_clock_last_heard = None
+
+    def _audio_clock_slacks(self) -> tuple[float, float]:
+        """How far the two clocks may disagree before it means something.
+
+        Both tolerances are about ONE QUANTITY -- how much audio the input
+        hands over at once -- and both were written as milliseconds fitted
+        against 512 samples at 44.1 kHz. That held until a machine delivered
+        nine blocks at a time: see AUDIO_CLOCK_GAP_SLACK_MS for the run where
+        the gap filter then kept the frames with no audio in them and threw
+        away the ones that had it.
+
+        The millisecond constants stay as floors, so a device whose blocks
+        are already small is unchanged to the millisecond -- which is the
+        machine both numbers were measured on.
+        """
+        block = 0.0
+        if self._audio_capture is not None:
+            try:
+                block = float(getattr(self._audio_capture, "delivery_ms", 0.0))
+            except (TypeError, ValueError):
+                block = 0.0
+        return (max(AUDIO_CLOCK_GAP_SLACK_MS, block * AUDIO_CLOCK_GAP_SLACK_BLOCKS),
+                max(AUDIO_CLOCK_SLACK_MS, block * AUDIO_CLOCK_SLACK_BLOCKS))
+
+    def _track_audio_clock(self, real_elapsed_s: float) -> None:
+        """Keep the strike stamps on the song clock, sound card and all.
+
+        A strike is stamped from the ring buffer's sample counter and the
+        song runs on `perf_counter`, and the two are not the same clock.
+        Measured on the player's own Shinedown run, over a 60 s stretch with
+        no anchor and no recording pull in it: the counter advanced 60 070 ms
+        against the song's 60 436 -- **0.61 %**, about 6 ms of lag a second.
+
+        Nothing downstream survives that. `timing_window` + `late_window`
+        gave a 630 ms budget on that run; each block began at the designed
+        ~430 ms and crossed 630 after about a minute, and past it a strike
+        arrives to find its note already swept to MISS. Bars 60-67 sat at
+        718-860 ms and went almost entirely red; bars 68-71, which a
+        re-anchor had just reset to 393, went almost entirely green. Same
+        playing, same detector, one number in between -- which is also why
+        pausing for a moment made it better: `_resume_audio` re-anchors.
+
+        So the offset is nudged towards what an anchor would set, every
+        frame, instead of waiting for the player to seek. `_apply_audio_anchor`
+        stays what it is -- the answer for an EVENT, where the clocks really
+        have jumped and the strikes in hand belong to a moment the song has
+        left. This is for the slow walk in between, which no event explains
+        and nothing was watching.
+
+        - **It creeps, it never jumps.** A step is capped at
+          `AUDIO_CLOCK_PULL_FRACTION` of the time that really passed, so a
+          strike still in the queue can never be displaced wholesale.
+        - **Slack first**, because `elapsed_ms()` advances one DELIVERY block
+          at a time while the song clock moves smoothly. Inside the slack
+          `_audio_clock_slacks` returns nothing is done, or the loop would
+          chase that sawtooth and hand the quantisation back as jitter --
+          which is exactly what it did on a machine handing over nine blocks
+          at once, for 6.25 s of pull on a run that needed none.
+        - **Both directions.** A counter running fast places a strike in the
+          future, which loses the note just as surely.
+        - **The mp3 pull cannot fight it**: `_follow_recording` moves
+          `_playback_ms` and `matcher.audio_offset_ms` by the same step, and
+          the error here is the difference between them, so its contribution
+          cancels exactly.
+        """
+        if self._audio_capture is None or self._matcher is None:
+            return
+        if self._reanchor_due or self._playback_ms < 0 or not self._playing:
+            # An event owns the clocks this frame. The baseline goes with it:
+            # the device stays open while the song is paused, or during the
+            # count-in, or while a page is being engraved, so the counter
+            # runs on and the song clock does not. Left standing, the next
+            # frame charged the WHOLE of that gap to the audio side and one
+            # frame to the song side -- which is how this run log came to
+            # report `audio_clock_ratio 0.9325`, a 6.75 % drifting device,
+            # on a run whose own control says the clocks were fine
+            # (`audio_clock_pulled_ms 73`, worst error 39 ms, 0 % of strikes
+            # over budget). A diagnostic measuring its own pauses is the
+            # sixth instance of a tool measuring itself in this project, and
+            # the tell was the same every time: a control that disagrees.
+            self._pause_audio_clock()
+            return
+        heard = self._audio_capture.elapsed_ms()
+        # Both tolerances scale with how much audio the input hands over at
+        # once, because the sawtooth they exist to ignore is one block tall
+        # and the millisecond constants were fitted against 11.6 ms of it.
+        gap_slack, pull_slack = self._audio_clock_slacks()
+        # A restarted capture is a NEW ring with the counter back at zero, so
+        # the difference is not time that passed -- it is a different clock.
+        if (self._audio_clock_last_heard is not None
+                and heard >= self._audio_clock_last_heard):
+            heard_gap = heard - self._audio_clock_last_heard
+            song_gap = real_elapsed_s * 1000.0
+            # ...and neither is a gap the loop was not awake for. Clearing
+            # the baseline at every early return was the first fix and it
+            # guarded the wrong door: `update()` returns above this call
+            # while the song is PAUSED and during the drill's breath, so the
+            # clear was never reached on the commonest case of all and the
+            # next playing frame charged the whole pause to the audio side
+            # and one frame to the song side. This closes the CLASS instead
+            # of the two instances: any future early return, any stalled
+            # frame the cap truncated, any device hiccup fails the same
+            # comparison, because a frame in which the two clocks disagree
+            # about the LENGTH OF THE FRAME is not a reading of either.
+            if abs(heard_gap - song_gap) <= gap_slack:
+                self._audio_clock_heard_ms += heard_gap
+                self._audio_clock_song_ms += song_gap
+            else:
+                self._audio_clock_gaps += 1
+        self._audio_clock_last_heard = heard
+        wanted = (self._playback_ms - heard * self._tempo_factor
+                  + self._sync_offset_song_ms())
+        error = wanted - self._matcher.audio_offset_ms
+        self._audio_clock_worst_ms = max(self._audio_clock_worst_ms, abs(error))
+        if abs(error) <= pull_slack:
+            return
+        room = real_elapsed_s * 1000.0 * AUDIO_CLOCK_PULL_FRACTION
+        step = max(-room, min(room, error))
+        self._matcher.audio_offset_ms += step
+        self._audio_anchor_song_ms += step
+        self._audio_clock_pulled_ms += abs(step)
 
     def set_noise_gate_db(self, db: float) -> None:
         """Set the noise gate, clamped to the useful range and rounded.
@@ -1582,6 +2243,20 @@ class PlayingScreen:
             self._take_tab_engraving()
 
         # Update signal level meter and tuner even when paused (so user can verify signal)
+        # A running take has to be told when the audio-to-song mapping moves,
+        # or its manifest describes a relationship the next seek has already
+        # invalidated -- which is what put one of the player's own takes 3.7 s
+        # out and made it read 31 % where the app's own offset reads 87 %.
+        #
+        # Above every early return, and that is the whole point of the
+        # placement. Beside `_apply_audio_anchor` reads better and is
+        # unreachable through a pause and through the drill's breath, which
+        # both return before it -- and a pause is followed by a resume that
+        # re-anchors, so those are the frames where the mapping is most likely
+        # to have moved. Same fault as the audio clock's baseline, which was
+        # also fixed inside a helper the early returns skip.
+        self._mark_take_offset()
+
         if self._audio_capture is not None:
             raw_db = self._audio_capture.get_signal_db()
             self._signal_db = raw_db
@@ -1630,6 +2305,11 @@ class PlayingScreen:
             if self._audio_capture is not None:
                 self._audio_capture.get_notes()
                 self._audio_capture.get_strike_windows()
+            # The device counter runs through a pause and the song clock does
+            # not, so this frame is not a measurement of either -- and this
+            # return is ABOVE _track_audio_clock, which is why clearing the
+            # baseline inside it was not enough.
+            self._pause_audio_clock()
             # Still worth a look: a stretched copy that lands while the song
             # is paused has to be swapped in, and the line that says how far
             # along it is has to keep moving. Pausing does not stop the work,
@@ -1638,7 +2318,47 @@ class PlayingScreen:
             return
 
         now = time.perf_counter()
+        # The drill's breath at the top of a passage. *"Beim Ueben mit Drill
+        # brauche ich 1,5 Sekunden Pause, wenn der Loop wieder auf Anfang
+        # springt."* The picture stands still where the loop landed, the
+        # backing is held rather than stopped, and nothing is matched -- the
+        # same three things wait mode already does, driven by a clock instead
+        # of by a pending note.
+        #
+        # BEFORE the clock is advanced rather than after, so a deliberate
+        # hold never reaches `clock_lost_ms` and `clock_ratio`. Those two
+        # exist to answer "did the picture keep real time", and a drill would
+        # otherwise report the app losing twelve seconds a ladder. The real
+        # seconds still count as practice: the player is sitting in front of
+        # the passage with a guitar on.
+        #
+        # Strikes are DROPPED rather than pinned to the first note the way
+        # wait mode pins them. The song stands still at the top of the
+        # passage while the player moves their hand, so what the microphone
+        # hears there is the hand and not the passage; pinning it would let
+        # the first note be credited a second and a half early, which is a
+        # hit window nobody chose. Both queues are drained for the reason the
+        # paused branch drains them: a strike window holds 341 ms of audio.
+        if self._breath_s > 0.0:
+            if self._last_tick is not None:
+                spent = min(now - self._last_tick, MAX_FRAME_STALL_S)
+                self._breath_s = max(0.0, self._breath_s - spent)
+                self._session_seconds += spent
+            self._last_tick = now
+            if self._audio_capture is not None:
+                self._audio_capture.get_notes()
+                self._audio_capture.get_strike_windows()
+            self._pause_audio_clock()
+            if self._breath_s <= 0.0:
+                self._release_breath()
+            self._update_mp3()
+            return
+
         prev_ms = self._playback_ms
+        # The first frame of a screen has no previous tick, so nothing has
+        # elapsed yet -- and every reader of this below has to be able to say
+        # so without a NameError.
+        real_elapsed = 0.0
         if self._last_tick is not None:
             # A frame that took longer than this is a machine that stalled --
             # a decoder, a device open, the operating system. Advancing the
@@ -1660,6 +2380,18 @@ class PlayingScreen:
             if raw_elapsed > MAX_FRAME_STALL_S:
                 self._clock_stalls += 1
             self._playback_ms += real_elapsed * 1000.0 * self._tempo_factor
+            # Playing ON is not evidence that anything was PLAYED, and this
+            # line used to be the whole of it: one frame after an arrow key
+            # the flag was gone, so seeking while the song ran gave no
+            # protection at all and the next pause jumped back off the spot
+            # the player had just chosen. The flag means "chose this spot and
+            # has not played since", and only a STRIKE spends it -- see where
+            # `_session_strikes` is counted. With audio off nothing can ever
+            # say whether a note was played, so the clock answers there,
+            # exactly as it did before; otherwise one arrow key really would
+            # switch the rewind off for the rest of the song.
+            if not self._audio_enabled:
+                self._position_chosen = False
             # REAL seconds, not song time: at 70 % speed the song is shorter
             # than the time you spent on it, and it is the time you spent that
             # a practice diary is about.
@@ -1697,6 +2429,15 @@ class PlayingScreen:
                 for player in self._midi_all():
                     player.seek(0)
 
+        # The one instant in the frame where song time and audio time both
+        # describe the present: the clock has been advanced, wait mode has
+        # settled it, and nothing has been matched against it yet.
+        self._apply_audio_anchor()
+        # ...and then the slow walk no event explains. After the anchor, so a
+        # frame that has just re-paired the clocks is left alone, and before
+        # anything is matched, so this frame's strikes use the corrected value.
+        self._track_audio_clock(real_elapsed)
+
         # Process audio matching (only during actual song, not count-in)
         if (self._playback_ms >= 0
                 and self._audio_enabled
@@ -1717,7 +2458,22 @@ class PlayingScreen:
             # would claim the same millisecond.
             self._matcher.record_timing_samples = not self._wait_mode_frozen
             self._matcher.record_contour = not self._wait_mode_frozen
-            self._session_strikes += sum(1 for d in detected if d.note.is_onset)
+            struck = sum(1 for d in detected if d.note.is_onset)
+            self._session_strikes += struck
+            if struck:
+                # Something was PLAYED since the spot was chosen, so it is no
+                # longer a spot the player is merely standing on and the next
+                # pause may give the last few strokes back. The one thing that
+                # spends the flag: *"wenn ich mit Maus oder Pfeiltasten wohin
+                # gefahren bin, dann darf die Pause keinen Sprung ausloesen,
+                # ausser ich haette dazwischen Noten gespielt."*
+                self._position_chosen = False
+            # WHERE the microphone heard something, in song time. A count
+            # cannot say which half of a song was played, and that is the
+            # question: "habe nur die 2. Haelfte gespielt, kann ich dann auch
+            # fuer den gespielten Teil eine Bewertung haben?"
+            self._heard_at += [d.timestamp_ms + self._matcher.audio_offset_ms
+                               for d in detected if d.note.is_onset]
             results = self._matcher.process_detected_notes(detected, self._playback_ms)
             # Per-string chord verdicts arrive ~380 ms after their strike, once
             # enough audio exists to tell a semitone apart. They can only
@@ -1743,8 +2499,17 @@ class PlayingScreen:
                 player.pause()
             self._playback_ms = self._loop_start_ms
             self._last_tick = time.perf_counter()
+            # BEFORE forget_from, which is what spends the verdicts this pass
+            # is scored on.
+            self._drill_pass()
             if self._matcher:
-                self._matcher.reset()
+                # The loop is a fresh pass over ITS OWN bars and nothing
+                # else. A full reset here threw away everything played
+                # before the loop was switched on, every few seconds.
+                self._matcher.forget_from(self._loop_start_ms)
+                # The strikes go with the verdicts, or a passage
+                # replayed would leave its old bars counted as played.
+                self._forget_heard_from(self._loop_start_ms)
             self._feedback.reset()
             for player in self._midi_all():
                 player.seek(self._backing_ms(self._loop_start_ms))
@@ -1752,6 +2517,10 @@ class PlayingScreen:
                 self._mp3_player.seek(self._mp3_ms(self._loop_start_ms))
             if self._audio_enabled and self._playing:
                 self._reanchor_audio_clock()
+            # A moment to get the hand back to the top of the passage. Last,
+            # after the backing has been seeked, so holding it holds it where
+            # the loop landed.
+            self._hold_breath()
             return
 
         if self._playback_ms >= self._timeline.duration_ms:
@@ -1781,6 +2550,12 @@ class PlayingScreen:
                         )
                         self._weakest_sections = weakest
                         self._song_completed = True
+                        # The complete pass, banked HERE. `progress` has
+                        # always recorded at this moment; the run history
+                        # did not, and a seek back into the song then spent
+                        # the very verdicts that made this score.
+                        self._finished_stats = dict(stats)
+                        self._write_run()
                     # Written whether or not anything scored: a run that
                     # scored nothing is the one most worth reading.
                     self._export_run_log()
@@ -1812,6 +2587,36 @@ class PlayingScreen:
             if event.key == self._step_key:
                 self._step_key = None
             return None
+        # The run comparison owns the keyboard and the mouse while it is up,
+        # the way the track picker owns the keyboard. It answers False when
+        # it is closed, so nothing below it changes.
+        if self._stats.handle_event(event):
+            return None
+        if (event.type == pygame.MOUSEBUTTONDOWN and event.button == 1
+                and self._stats_button is not None
+                and self._stats_button.collidepoint(event.pos)):
+            self._open_stats()
+            return None
+        # The strip along the bottom is the one thing on this screen the mouse
+        # means anything to. It is checked before the keyboard gate below,
+        # which returns None for every event that is not a key -- which is why
+        # a pointer never reached this screen at all until now.
+        # Clicking the sheet goes there. A plain jump and nothing else --
+        # the play state is left exactly as it was, the same as a click on
+        # the strip, because the two are the same gesture at two sizes.
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            # The tuning strip first: it is HUD text drawn OVER everything at
+            # the top, so whatever is underneath must not answer for it.
+            picked = self._tuning_click(event.pos)
+            if picked is not None:
+                return picked
+            at = self._sheet_ms_at(event.pos)
+            if at is not None:
+                self.seek(at)
+                return None
+        if event.type in (pygame.MOUSEBUTTONDOWN, pygame.MOUSEMOTION,
+                          pygame.MOUSEBUTTONUP):
+            return self._handle_strip_mouse(event)
         if event.type != pygame.KEYDOWN:
             return None
 
@@ -1819,6 +2624,22 @@ class PlayingScreen:
         # the selection instead of seeking through the song
         if self._track_menu_open:
             return self._handle_track_menu_event(event)
+
+        # A text box is a text box wherever it is asked about: while the help
+        # page's search owns the letters, `h` is an h and `o` is an o. The
+        # same rule the rename editor needed, and the reason it is here at
+        # the top rather than beside the help key -- every letter below this
+        # line is a shortcut.
+        if self._help_find is not None:
+            return self._help_typing(event)
+        if (self._show_help
+                and (event.key == pygame.K_SLASH or event.unicode == "/")):
+            # The character as well as the key, because a slash is Shift+7
+            # on a German keyboard and the key code is then whatever the
+            # layout happens to send -- the same three-signal lesson as
+            # `shift_held`.
+            self._help_find = ""
+            return None
 
         if event.key == pygame.K_SPACE:
             self.toggle_play()
@@ -1836,6 +2657,14 @@ class PlayingScreen:
                 self._reopen_output()
             else:
                 self._toggle_audio()
+        elif (event.key in (pygame.K_PAGEUP, pygame.K_PAGEDOWN)
+              and ctrl_held(event) and self._drill is not None
+              and not self._drill.finished):
+            # The one thing the ladder could not be told. Tested BEFORE the
+            # plain keys, because an `if` chain is read in order -- and those
+            # two END the drill by design, which is the right answer for a
+            # hand on the speed and the wrong one for "this step is fine".
+            self._drill_step(1 if event.key == pygame.K_PAGEUP else -1)
         elif event.key == pygame.K_PAGEDOWN:
             if self._step_key_ready(event.key):
                 self.set_tempo_factor(self._tempo_factor - 0.05)
@@ -1846,9 +2675,22 @@ class PlayingScreen:
             self._set_loop_start(self._playback_ms)
         elif event.key == pygame.K_o:
             self._set_loop_end(self._playback_ms)
+        elif event.key == pygame.K_p and shift_held(event):
+            # P is the loop; Shift+P drills the loop. Tested first, because
+            # a shifted key placed after its unshifted twin is never reached.
+            self.drill_current_loop()
         elif event.key == pygame.K_p:
             self._toggle_loop()
         elif event.key == pygame.K_r:
+            # The gate every other stepping key has had since the practice
+            # speed walked from 100 % to 50 % on one press. R is the most
+            # expensive step in the app -- it reloads the song and rebuilds
+            # the stretched recording -- so a 40 ms repeat drained out of a
+            # stalled frame walks the whole list and builds a copy for a
+            # tuning nobody asked for. *"Es springt mit Sh+R und R von ganz
+            # vorne nach ganz hinten, wenn ich so kurz tippe wie moeglich."*
+            if not self._step_key_ready(event.key):
+                return None
             return self._next_tuning(-1 if shift_held(event)
                                      else +1)
         elif (event.key == pygame.K_s and event.mod & pygame.KMOD_ALT
@@ -1857,25 +2699,36 @@ class PlayingScreen:
             # it: an elif chain is read in order, and Alt is neither Ctrl nor
             # Shift.
             self._cycle_sync_source()
-        elif (event.key == pygame.K_s and event.mod & pygame.KMOD_CTRL
+        elif (event.key == pygame.K_s and ctrl_held(event)
                 and not shift_held(event)):
             self._start_auto_sync()
         elif (event.key == pygame.K_s and not shift_held(event)
-                and not event.mod & pygame.KMOD_CTRL):
+                and not ctrl_held(event)):
             self._toggle_sync_block()
         elif event.key == pygame.K_s and shift_held(event):
             if self._sync_key_held:
                 return None                    # a repeat, not a second press
             self._sync_key_held = True
-            if event.mod & pygame.KMOD_CTRL:
+            if ctrl_held(event):
                 self._clear_sync_rate()
             else:
                 self._set_sync_point()
         elif event.key == pygame.K_b:
+            # Asked for by the player, and the reason is the order he works
+            # in: *"Zuerst uebe ich mit Sh+B und dann spaeter mit B, damit es
+            # auch den Background hat."* The part he is learning came second
+            # on the keyboard and first in the practice, so the unshifted key
+            # is the guide now and the band is shifted.
             if shift_held(event):
-                self._toggle_guide_track()
-            else:
                 self._toggle_backing()
+            else:
+                self._toggle_guide_track()
+        elif event.key == pygame.K_x and shift_held(event):
+            # Tested BEFORE the plain X below, which lowers the noise gate:
+            # an `elif` chain is read in order, so a shifted key placed after
+            # its unshifted twin is never reached -- which is how the chord
+            # view once shipped inert.
+            self._toggle_stretch_engine()
         elif event.key == pygame.K_x:
             self._take_gate_by_hand()
             self.set_noise_gate_db(self._noise_gate_db - 5)
@@ -1883,12 +2736,7 @@ class PlayingScreen:
             # Tested BEFORE the plain C below, which raises the noise gate:
             # an `elif` chain is read in order, so a shifted key placed after
             # its unshifted twin is never reached at all.
-            self._chord_mode = not self._chord_mode
-            if hasattr(self._config, "chord_view"):
-                self._config.chord_view = self._chord_mode
-                self._config.save()
-            self._say("Chord view on — grips and blocks"
-                      if self._chord_mode else "Chord view off")
+            self._step_chord_level()
         elif event.key == pygame.K_c:
             # C is the key that walked this player's gate to the old ceiling,
             # five decibels at a time, on advice the app kept repeating --
@@ -1903,7 +2751,13 @@ class PlayingScreen:
         elif event.key == pygame.K_f:
             self._cycle_fret_limit()
         elif event.key == pygame.K_d:
-            self._export_run_log()
+            if shift_held(event):
+                # D writes the log of THIS run; Shift+D shows every run there
+                # has been. Both are the record of what happened, which is
+                # why they share a letter.
+                self._open_stats()
+            else:
+                self._export_run_log()
         elif event.key == pygame.K_F1:
             self._toggle_string(1)
         elif event.key == pygame.K_F2:
@@ -1921,12 +2775,30 @@ class PlayingScreen:
                 self._toggle_steady_pace()
             else:
                 self._toggle_vsync()
+        elif event.key == pygame.K_q:
+            # The only plain letter this screen had left, and it is given to
+            # an ARRANGEMENT rather than to a mode of an existing key: `E` is
+            # already Skip here, and one key meaning two things depending on
+            # where you are is the fault this file has paid for three times.
+            return ("simplify", not self._simplified)
         elif event.key == pygame.K_e:
             self._skip_rest()
         elif event.key == pygame.K_v:
             self._toggle_chord_mode()
         elif event.key == pygame.K_j:
             self._toggle_chord_verify()
+        elif event.key == pygame.K_g and shift_held(event):
+            # The tuner, on the tuning this song is being PLAYED in. Tested
+            # BEFORE the plain G, because an `if` chain is read in order and
+            # a shifted key placed after its unshifted twin is never reached
+            # -- which is how the chord view once shipped inert.
+            #
+            # G rather than a letter of its own because every single letter
+            # on this screen is taken: G is what opens the calibration
+            # wizard from the song list -- the app's other "set the guitar
+            # up" screen -- and the tuner already takes G as its own way
+            # back out.
+            return "tuner"
         elif event.key == pygame.K_g:
             self._cycle_timing_window()
         elif event.key == pygame.K_TAB:
@@ -1934,7 +2806,7 @@ class PlayingScreen:
         elif event.key in (pygame.K_n, pygame.K_m):
             self._nudge_backing(1 if event.key == pygame.K_m else -1, event.mod)
         elif event.key == pygame.K_u:
-            if event.mod & pygame.KMOD_CTRL:
+            if ctrl_held(event):
                 self._paste_songsterr_link()
             elif shift_held(event):
                 self._choose_mp3_backing()
@@ -1961,12 +2833,17 @@ class PlayingScreen:
         elif event.key == pygame.K_l:
             self._loop_weakest_section()
         elif event.key == pygame.K_h:
-            self._show_help = not self._show_help
+            self._step_help()
         elif event.key == pygame.K_y:
             if shift_held(event):
                 self._export_timing_samples()
             else:
                 self._show_timing = not self._show_timing
+        elif event.key == pygame.K_w and shift_held(event):
+            # Tested before the plain W, because an `if` chain is read in
+            # order and a shifted key placed after its unshifted twin is
+            # never reached -- which is how the chord view once shipped inert.
+            self._toggle_take()
         elif event.key == pygame.K_w:
             self._toggle_wait_mode()
         elif event.key == pygame.K_k:
@@ -1982,7 +2859,26 @@ class PlayingScreen:
         return None
 
     def render(self, surface: pygame.Surface) -> None:
-        """Draw the full playing screen."""
+        """Draw the full playing screen, and anything over the top of it.
+
+        Split in two because the body has three views and three returns, and
+        the run comparison has to be drawn LAST in all of them. Three copies
+        of one call is how a view quietly ends up without it -- the fault
+        this file has already paid for at the strip, the footer and the help.
+        """
+        # Cleared here and nowhere else: every link on this screen is put
+        # back by the drawing that owns it, so a word that stopped being
+        # drawn stops being clickable in the same frame.
+        self._links.clear()
+        # Cleared with the links and for the same reason: a frame that does
+        # not DRAW the tuning strip must not leave last frame's rects behind
+        # for the mouse to hit.
+        self._tuning_hits = []
+        self._render_body(surface)
+        self._stats.draw(surface)
+
+    def _render_body(self, surface: pygame.Surface) -> None:
+        """Draw the song itself, in whichever view is up."""
         t = get_theme()
         layout = self._layout(surface)
         if (self._last_layout is None
@@ -2029,9 +2925,11 @@ class PlayingScreen:
         self._draw_hit_zone(surface, layout)
         # UNDER the notes: the block says "these belong together and this is
         # what it is called", the heads keep saying which string went right.
-        self._draw_chord_blocks(surface, layout)
+        if self._chord_marks:
+            self._draw_chord_blocks(surface, layout)
         self._draw_notes(surface, layout)
-        self._draw_chord_names(surface, layout)
+        if self._chord_marks:
+            self._draw_chord_names(surface, layout)
         self._draw_chord_cards(surface, layout)
         self._draw_hud(surface, layout)
 
@@ -2190,6 +3088,26 @@ class PlayingScreen:
         down = order[here - 1][0] if here > 0 else "—"
         return f"R \u2192 {up}    Shift+R \u2192 {down}"
 
+    def _choose_tuning(self, shift: int):
+        """Play the song at this transpose, named on screen. One answer for
+        the key and for the mouse, so a click and a press cannot come to mean
+        different things."""
+        order, _here = self._tuning_order()
+        name = next((n for n, s in order if s == shift), None)
+        if name is None or shift == self._transpose:
+            return None
+        self._say(f"Playing in {name}"
+                  + (f" — the recording moves {shift:+d} semitones with you"
+                     if shift else " — as written"))
+        return ("transpose", shift)
+
+    def _tuning_click(self, pos) -> tuple[str, int] | None:
+        """A click on the tuning strip, or None if it landed elsewhere."""
+        for rect, shift in self._tuning_hits:
+            if rect.collidepoint(pos):
+                return self._choose_tuning(shift)
+        return None
+
     def _next_tuning(self, step: int):
         """Play the same shapes on a differently tuned guitar (R).
 
@@ -2214,13 +3132,7 @@ class PlayingScreen:
             self._say(f"Already the {'highest' if step > 0 else 'lowest'} "
                       f"tuning this song can be played in ({order[here][0]})")
             return None
-        name, shift = order[wanted]
-        if shift == self._transpose:
-            return None
-        self._say(f"Playing in {name}"
-                  + (f" — the recording moves {shift:+d} semitones with you"
-                     if shift else " — as written"))
-        return ("transpose", shift)
+        return self._choose_tuning(order[wanted][1])
 
     def _tab_offset_for(self, page, row: int, page_h: float,
                         view_h: float) -> int:
@@ -2295,7 +3207,7 @@ class PlayingScreen:
         drawing places the names in it -- two readings of this would put the
         chord names half over the top string.
         """
-        return (sheet.CHORD_STRIP if self._chord_mode and self._chord_names
+        return (sheet.CHORD_STRIP if self._chord_marks and self._chord_names
                 else sheet.NUMBER_STRIP)
 
     def _sheet_head_px(self, room: int) -> float:
@@ -2314,17 +3226,28 @@ class PlayingScreen:
     def _sheet_layout(self, width: int, head_px: float) -> list:
         """The song as rows, laid out once per song, size and filter.
 
-        Never per frame: this walks every bar of the song. A loop that looks
-        cheap until it runs sixty times a second is the fault this display
-        has had to fix three times.
+        `head_px` is how TALL a head may be -- the vertical room, which is
+        what +/- moves. How WIDE it is drawn is a different question with a
+        different answer (`sheet.head_width_for`), because the thing that
+        decides it is the music rather than the window: a bar holding one
+        sixteenth needs sixteen minimum gaps of width whatever the screen
+        is, so on a dense song a square head puts one bar on a line.
+
+        Never per frame: this walks every bar of the song twice. A loop that
+        looks cheap until it runs sixty times a second is the fault this
+        display has had to fix three times.
         """
         key = (width, round(head_px, 1), self._filter_signature(),
                id(self._timeline))
         if key != self._sheet_key:
             notes = [n for n in self._timeline.notes
                      if self._note_passes_filter(n)]
+            units = sheet.bar_units(self._timeline,
+                                    passes=self._note_passes_filter)
+            wide = sheet.head_width_for(units, float(width), head_px)
+            self._sheet_head_w = wide
             self._sheet_rows = sheet.lay_out(
-                self._timeline, float(width), head_px,
+                self._timeline, float(width), wide,
                 passes=self._note_passes_filter)
             # Where each slide, hammer-on and pull-off is GOING. Over the
             # whole song rather than the row, because the note a technique
@@ -2380,6 +3303,11 @@ class PlayingScreen:
         was = surface.get_clip()
         surface.set_clip(pygame.Rect(0, top, w, room))
         showing = sheet.rows_that_fit(room, head, self._sheet_strip()) + 1
+        # What a click has to be read against. Kept from the frame that was
+        # DRAWN rather than worked out again in the handler: `scroll` comes
+        # out of the glide, and asking it a second time would step it.
+        self._sheet_hit = (int(top), int(room), pad, pitch, scroll,
+                           current, showing, rows)
         for index in range(current, min(len(rows), current + showing)):
             self._draw_sheet_row(surface, rows[index], pad,
                                  top + index * pitch - scroll, head,
@@ -2475,7 +3403,7 @@ class PlayingScreen:
         pygame.draw.line(surface, t.lane_line, (x0 + content_w, int(lanes_top)),
                          (x0 + content_w, int(lanes_top + band_h)), 1)
 
-        if self._chord_mode:
+        if self._chord_marks:
             self._draw_sheet_chords(surface, row, x0, y, lanes_top, lane_h)
 
         # Every head first, every number second -- the same two passes the
@@ -2527,17 +3455,30 @@ class PlayingScreen:
                           or note.slide_out)
             if ((note.timestamp_ms, note.string) in self._palm_mute_starts
                     and not badged):
-                self._draw_badge(surface, "PM", x + head,
+                self._draw_badge(surface, "PM", x + width,
                                  self._badge_y(cy, head, head / 2), head,
                                  base, False)
 
-        fret_font = self._fret_font(radius, radius, self._fret_digits)
-        for note, x, cy, _width, _base in marks:
+        # Sized and centred on the head's own WIDTH, which is no longer its
+        # height: a digit centred at x + head/2 would sit outside a narrow
+        # head, and one sized for the height would not fit in it.
+        #
+        # The ROW's head width, never the row's narrowest note. The standing
+        # rule is that a number may not be one size on one note and another
+        # on the one beside it -- a size that varied inside a line would read
+        # as emphasis the music never asked for. A row that is one bar too
+        # dense to part at the song's size has a size of its own, and it
+        # changes at the line break; see `sheet.lay_out`. Every other row is
+        # the song's, so on almost every song this is the one number it has
+        # always been.
+        fret_font = self._fret_font(
+            (row.head or self._sheet_head_w) / 2, radius, self._fret_digits)
+        for note, x, cy, width, _base in marks:
             text = "X" if note.dead else str(note.fret)
             drawn = fret_font.render(text, True, t.note_text)
-            if drawn.get_width() > 2 * radius:
+            if drawn.get_width() > width:
                 continue
-            tx = int(x + radius) - drawn.get_width() // 2
+            tx = int(x + width / 2) - drawn.get_width() // 2
             ty = int(cy) - drawn.get_height() // 2
             outline = fret_font.render(text, True, (0, 0, 0))
             for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
@@ -2627,6 +3568,25 @@ class PlayingScreen:
             surface.blit(drawn, (int(x) - drawn.get_width() // 2,
                                  cy - drawn.get_height() // 2))
 
+    def _drained(self, note, colour: tuple[int, int, int]):
+        """The verdict's colour, drained where nothing actually checked it.
+
+        *"Kannst du Dinge, die du nicht bewerten kannst grau machen? Es ist
+        ok, wenn du sie vorerst als gueltig zaehlst ... aber ich wuerde gerne
+        sehen, was du eigentlich nicht beurteilen konntest."* So the verdict
+        keeps its hue and loses its conviction: a drained green is a chord
+        string credited to a strum nobody could confirm, a drained red is a
+        note whose window held a strike the detector could make nothing of.
+        Both still count exactly as they did.
+
+        One implementation for all three views. Three readers of this
+        question would be three answers to it, which is the fault this
+        project has paid for at the repeats, the transpose and the keys.
+        """
+        if self._matcher is not None and self._matcher.unreliable(note):
+            return unsure(colour)
+        return colour
+
     def _sheet_note_colour(self, note, base: tuple[int, int, int]):
         """A note's colour on the sheet. Nothing here is dimmed.
 
@@ -2646,7 +3606,7 @@ class PlayingScreen:
         if self._audio_enabled and self._matcher is not None:
             name = _TAB_VERDICT_COLOURS.get(self._matcher.get_note_state(note))
             if name is not None:
-                return getattr(get_theme(), name)
+                return self._drained(note, getattr(get_theme(), name))
         return base
 
     def sheet_chord_names(self, row, x0: int, width_of) -> list[tuple[int, str]]:
@@ -2739,14 +3699,14 @@ class PlayingScreen:
     def _draw_sheet_chords(self, surface: pygame.Surface, row, x0: int,
                            y: float, lanes_top: float,
                            lane_h: float) -> None:
-        """The chord blocks and their names, on the sheet (Shift+C).
+        """The chord blocks and their names, on the sheet.
 
-        The grip CARDS need nothing from this view -- they are drawn by the
+        Always drawn, like the board's. The grip CARDS need nothing from this
+        view -- they are drawn by the
         board's own method, because "which grip is the hand on" never
         depended on the scrolling. Only the block and the name have to be
         told where the notes ended up.
         """
-        from pickhero.tabs.chord_shapes import shape_of
         t = get_theme()
         strip = lanes_top - y
         # As big as the staff allows, but never taller than the strip it is
@@ -2763,7 +3723,7 @@ class PlayingScreen:
             group = groups[when]
             if len(group) < 2:
                 continue
-            if shape_of([p.note for p in group]) is None:
+            if self._chord_shape_at.get(when) is None:
                 continue
             strings = [p.note.string for p in group]
             left = min(p.x for p in group)
@@ -2883,7 +3843,17 @@ class PlayingScreen:
     def _layout(self, surface: pygame.Surface) -> _Layout:
         """Compute layout from current surface dimensions."""
         w, h = surface.get_size()
-        lane_area = h - LANE_TOP_MARGIN - LANE_BOTTOM_MARGIN
+        # Kept for the run log: these frame times are mostly fill and blit,
+        # so they scale with the pixels, and a frame figure without the size
+        # it was measured at cannot be compared with another machine's.
+        self._frame_size = (w, h)
+        # The strip along the bottom takes its band out of the music, and it
+        # takes a CONSTANT one. Measuring it off the footer would put the
+        # board's note height downstream of the footer's height -- and the
+        # footer carries "N s ahead", which comes out of the note height. That
+        # circle is the 44.4 -> 44.5 px loop this project has already caught
+        # once; a constant cannot close it.
+        lane_area = h - LANE_TOP_MARGIN - LANE_BOTTOM_MARGIN - strip.STRIP_BAND
         # Compact fretboard band, centred in the available area, instead of
         # six lanes stretched over the whole window
         lane_height = min(lane_area / 6, h * MAX_LANE_HEIGHT_FRACTION)
@@ -3093,9 +4063,27 @@ class PlayingScreen:
         # look-ahead is bought and sold in width.
         self._head_h_px = max(head, layout.note_h)
         self._chord_names = self._build_chord_names()
-        from pickhero.tabs.chord_shapes import changes_in
+        from pickhero.tabs.chord_shapes import changes_in, shapes_in
         self._chord_shapes = changes_in(self._timeline)
+        # Which grip sits at each moment, answered ONCE for the whole song.
+        # `shapes_in`'s own docstring says why -- "built once per song... this
+        # walks every note in the piece, which is exactly the kind of loop
+        # this project has already had to move out of a frame three times" --
+        # and both block paths were calling `shape_of` per group per FRAME
+        # anyway. Harmless while the blocks were off by default; a permanent
+        # per-frame cost from the moment the marking became always-on, and
+        # the measurement that shipped with that change was taken on a
+        # 167-note lead where there is almost no chord to find.
+        #
+        # It also makes the cards, the board's blocks and the sheet's blocks
+        # read ONE answer. They did not: the cards come off `_chord_shapes`,
+        # which is built from the written timeline, while the blocks re-derived
+        # from the FILTERED notes on screen -- so a muted string could put a
+        # different name on the block from the one on the card beside it.
+        self._chord_shape_at = {int(round(when)): shape
+                                for when, shape in shapes_in(self._timeline)}
         self._rests = self._build_rests()
+        self._last_onset_ms = None
         self._scroll_speed_signature = self._filter_signature()
 
     def _build_rests(self) -> list[tuple[float, float]]:
@@ -3110,10 +4098,22 @@ class PlayingScreen:
 
         The outro is deliberately NOT in here. It is the biggest hole in the
         material -- 52 s on one song's lead guitar, 37 s on its rhythm track --
-        and there is no next note to skip to, so it is announced (see
-        `_rest_hud_text`) and never offered as a jump.
+        and there is no next note to skip to, so it is `_skip_offer`'s other
+        answer rather than a rest.
+
+        **Over the notes the SCREEN shows.** A note a filter hides is not a
+        note the player can see, so a stretch where every note is hidden is
+        a rest to them whatever the tab writes -- and the key said there was
+        something coming. `_rewind_for_pause` has read it that way since it
+        was built ("a note a filter hides is not an onset the player can see,
+        so it cannot be one of the three they are counting back"); the rests
+        never got the same rule. Measured on the player's own tab at a fret
+        limit of 7, the last rest starts visibly at 156.0 s and the key only
+        offered it from 174.5 -- 18.5 s of empty board it refused to skip.
         """
-        notes = sorted(self._timeline.notes, key=lambda n: n.timestamp_ms)
+        notes = sorted((n for n in self._timeline.notes
+                        if self._note_passes_filter(n)),
+                       key=lambda n: n.timestamp_ms)
         rests: list[tuple[float, float]] = []
         sounding_to = 0.0
         for note in notes:
@@ -3122,9 +4122,97 @@ class PlayingScreen:
             sounding_to = max(sounding_to, note.end_ms)
         return rests
 
-    def _last_note_end_ms(self) -> float:
-        """When the last written note stops sounding, 0.0 for an empty track."""
-        return max((n.end_ms for n in self._timeline.notes), default=0.0)
+    def _nothing_left_ms(self) -> float:
+        """When there is nothing left to PLAY, 0.0 for a track with no notes.
+
+        The last onset the screen shows, plus the window a strike on it can
+        still be delivered in -- `timing_window_ms + late_window_ms`, the
+        same budget `strike_delay_budget` is written from, so the note's
+        verdict is settled by the time this answers.
+
+        It was the END of the last note's ring, and that is the right rule
+        for an INNER rest (see `_build_rests`: skipping one would skip a note
+        still sounding and still being scored) and the wrong one here. The
+        last note is already struck and already judged; a ring is not
+        something left to play. Measured on the player's own tab: the last
+        onset is at 226.9 s, it stops sounding at 233.5 and the clock runs to
+        235.6 -- so the key that jumps to the end of the song answered in the
+        **last 2.1 s of it** and nowhere else, which is the "zu Ende springen
+        klappt nicht" that was reported.
+
+        The onset is cached, and the grace is not: the walk over every note
+        is what had to come out of the frame -- it is asked twice a frame for
+        the footer and once more by the help, and on a long song that was
+        four million iterations over the eighty frames the scaling test
+        times. `G` moves the grace mid-song, so adding it per call is what
+        stops the cache from answering for a window nobody is using any more.
+        """
+        if self._last_onset_ms is None:
+            self._last_onset_ms = max(
+                (n.timestamp_ms for n in self._timeline.notes
+                 if self._note_passes_filter(n)), default=0.0)
+        if self._last_onset_ms <= 0.0:
+            return 0.0
+        return (self._last_onset_ms + self._config.timing_window_ms
+                + self._late_window_ms())
+
+    def _bar_ms_at(self, ms: float) -> float | None:
+        """How long the bar at `ms` is, or None for a tab with no measures.
+
+        Read off the BAR rather than from the tempo, so it follows a time
+        signature change: 3/4 and 6/8 at one tempo are the same length of
+        time and a different piece of music. Past the last bar line the last
+        bar answers, because there is nothing else that could.
+        """
+        measures = getattr(self._timeline, "measures", None) or []
+        if not measures:
+            return None
+        for measure in measures:
+            if measure.start_ms <= ms < measure.end_ms:
+                length = measure.end_ms - measure.start_ms
+                return length if length > 0 else None
+        length = measures[-1].end_ms - measures[-1].start_ms
+        return length if length > 0 else None
+
+    def _lead_in_to(self, note_ms: float) -> float:
+        """Where to land so the player can count themselves into `note_ms`.
+
+        The bar line of the bar BEFORE the one the note is in -- a point you
+        can count from (1-2-3-4 and in), which a fixed number of seconds is
+        not. A note sitting exactly on a bar line therefore gets one whole
+        bar; one sitting mid-bar gets between one and two.
+
+        **And one bar line FURTHER where the first does not clear
+        `GAP_LEAD_IN_MS`.** A bar at 130 BPM is 1.8 s, where the constant this
+        replaced was 3 -- less time to get the hand to the fret, which is a
+        real cost and was reported as one. One extra step, never a loop: the
+        fastest song to hand has 1.61 s bars and one step reaches 3.2 s, so
+        nothing on this material needs a third, and three bars of counting is
+        the player sitting idle rather than reading ahead.
+
+        `GAP_LEAD_IN_MS` is the fallback for a tab that parsed without
+        measure info, because a key that silently does nothing is worse than
+        one that does less -- the same fallback the arrow keys' bar snap has.
+
+        One reader, because three things want this answer: where E lands,
+        whether a rest is still worth jumping to at all, and whether the HUD
+        should offer the key. Two of them disagreeing would be a key that
+        jumps backwards or one that is advertised and refuses.
+        """
+        starts = [m.start_ms
+                  for m in getattr(self._timeline, "measures", None) or []]
+        if not starts:
+            return max(0.0, note_ms - GAP_LEAD_IN_MS)
+        # The margin is what stops a note a hair under its own bar line --
+        # which float arithmetic produces -- from being read as the bar
+        # before and given two bars of lead-in instead of one.
+        index = bisect.bisect_right(starts, note_ms + BAR_SNAP_MARGIN_MS) - 1
+        if index <= 0:
+            return 0.0
+        index -= 1
+        if index > 0 and note_ms - starts[index] < GAP_LEAD_IN_MS:
+            index -= 1
+        return starts[index]
 
     def _rest_at(self, ms: float) -> tuple[float, float] | None:
         """The long rest the given moment sits inside, if any."""
@@ -3138,10 +4226,13 @@ class PlayingScreen:
 
         A rest already within the lead-in is not worth jumping into: the jump
         would be backwards, or a fraction of a second forwards, and either is
-        worse than doing nothing.
+        worse than doing nothing. Which is why this asks `_lead_in_to` rather
+        than subtracting a constant -- the lead-in is a bar now, and a bar at
+        50 BPM is 4.8 s where the old constant was 3, so a test that did not
+        move with it would offer a jump that goes backwards.
         """
         for start, until in self._rests:
-            if until - GAP_LEAD_IN_MS > ms + 1.0:
+            if self._lead_in_to(until) > ms + 1.0:
                 return (start, until)
         return None
 
@@ -3154,20 +4245,20 @@ class PlayingScreen:
         already paid for several times over.
         """
         if not self._rests:
-            if self._playback_ms >= self._last_note_end_ms() > 0:
-                self._say("Nothing left to play on this track")
+            if self._playback_ms >= self._nothing_left_ms() > 0:
+                self._skip_to_end()
             else:
                 self._say("No long rest in this track")
             return
         rest = self._next_rest_after(self._playback_ms)
         if rest is None:
-            if self._playback_ms >= self._last_note_end_ms() > 0:
-                self._say("Nothing left to play on this track")
+            if self._playback_ms >= self._nothing_left_ms() > 0:
+                self._skip_to_end()
             else:
                 self._say("No rest ahead to skip")
             return
         start, until = rest
-        target = until - GAP_LEAD_IN_MS
+        target = self._lead_in_to(until)
         # A loop is a decision about where the song is allowed to be, and it
         # outranks this: jumping out of one would be undone by the loop itself
         # on the very next frame, which is a key that looks broken.
@@ -3175,35 +4266,97 @@ class PlayingScreen:
                 and target > self._loop_end_ms):
             self._say("Loop is on — the next rest is outside it (I/O)")
             return
-        skipped = target - max(self._playback_ms, start)
+        # Floored, because the lead-in is a bar now and a bar line can fall
+        # BEFORE the rest it leads into -- which would otherwise report a
+        # negative number of seconds skipped.
+        skipped = max(0.0, target - max(self._playback_ms, start))
         self.seek(target)
         if skipped >= 1000.0:
             self._say(f"Skipped {skipped / 1000.0:.0f} s of rest")
         else:
             self._say("Jumped to the next note")
 
-    def _rest_hud_text(self) -> str | None:
-        """What to say while the player has nothing to play, or None.
+    def _skip_to_end(self) -> None:
+        """Nothing left to play, so go to the end of the song.
 
-        Only while they are actually sitting in the hole. Announcing a rest
-        before it arrives is noise on a line that is read at a glance, and the
-        moment it is worth reading is the moment nothing is happening.
+        The outro is the biggest hole in the material -- 52 s on one song's
+        lead guitar, 37 s on its rhythm track -- and `_build_rests`
+        deliberately leaves it out because there is no next note to land in
+        front of. Saying so while the player sits in it is still right;
+        refusing to MOVE was not, and a picture scrolling through nothing
+        looks exactly like a picture that has stopped.
+
+        The notes it jumps over stay unreached rather than being swept up as
+        misses: `seek` carries `matcher.skip_to` for every forward jump, and
+        past the last note there are none to jump over anyway.
+        """
+        end = self._timeline.duration_ms
+        if self._playback_ms >= end - 1.0:
+            self._say("Already at the end of the song")
+            return
+        # A loop outranks this, the same as it outranks a rest jump: landing
+        # outside one is undone by the loop on the very next frame.
+        if (self._loop_enabled and self._loop_end_ms is not None
+                and end > self._loop_end_ms):
+            self._say("Loop is on — the end is outside it (I/O)")
+            return
+        skipped = (end - self._playback_ms) / 1000.0
+        self.seek(end)
+        if skipped >= 1.0:
+            self._say(f"Skipped {skipped:.0f} s of outro — song over")
+        else:
+            self._say("Jumped to the end of the song")
+
+    def _skip_offer(self) -> tuple[str, float] | None:
+        """What E would do here: ("rest", s to the next note), ("end", s of
+        song left), or None where it would do nothing.
+
+        Only while the player is actually sitting in the hole. Announcing a
+        rest before it arrives is noise on a line that is read at a glance,
+        and the moment it is worth reading is the moment nothing is
+        happening.
+
+        One reader, because three things want this answer -- the footer
+        entry, the help page and (through `_next_rest_after`) the key itself.
+        A footer that lights up while the key refuses is the fault `K` and
+        its HUD line have been held to since the timing report.
         """
         if self._playback_ms < 0 or not self._timeline.notes:
             return None
         rest = self._rest_at(self._playback_ms)
         if rest is not None:
-            left = (rest[1] - self._playback_ms) / 1000.0
-            if left <= GAP_LEAD_IN_MS / 1000.0:
+            if self._lead_in_to(rest[1]) <= self._playback_ms + 1.0:
                 return None
-            return f"Rest: {left:.0f} s to the next note — E skips ahead"
-        last_end = self._last_note_end_ms()
-        if last_end > 0 and self._playback_ms >= last_end:
+            return ("rest", (rest[1] - self._playback_ms) / 1000.0)
+        done = self._nothing_left_ms()
+        if done > 0 and self._playback_ms >= done:
             left = (self._timeline.duration_ms - self._playback_ms) / 1000.0
             if left < 1.0:
                 return None
-            return f"Nothing left to play — {left:.0f} s of song to run"
+            return ("end", left)
         return None
+
+    def _skip_label(self, offer: tuple[str, float] | None) -> str:
+        """The footer's own words for `_skip_offer`.
+
+        Every other entry in that footer carries the state of the thing it
+        names and this one carried nothing, so a rest was one colour change
+        among twelve. The sentence that used to say it -- "Rest: 29 s to the
+        next note -- E skips ahead" -- was drawn in the left column and went
+        with the HUD cleanup; the footer is where it belongs now.
+
+        No dash where there is no offer, and that is not a style choice: a
+        dash is the positive claim `U: MP3 —` makes, and the key may still
+        have a rest AHEAD of here. `_skip_offer` deliberately speaks only
+        while the player is sitting in the hole -- announcing a rest before
+        it arrives is noise on a line read at a glance -- so the bare key is
+        the honest third state. What must never happen is the other way
+        round, the entry offering a jump the key then refuses, and that is
+        one reader.
+        """
+        if offer is None:
+            return "E: Skip"
+        return f"E: {'Skip' if offer[0] == 'rest' else 'End'} {offer[1]:.0f} s"
 
     def _build_chord_names(self) -> list[tuple[float, str]]:
         """(when, name) for every chord CHANGE in the song.
@@ -3246,14 +4399,12 @@ class PlayingScreen:
         for note in notes:
             at.setdefault(int(round(note.timestamp_ms)), []).append(note)
 
-        from pickhero.tabs.chord_shapes import shape_of
-
         out = []
         for when in sorted(at):
             group = at[when]
             if len(group) < 2:
                 continue
-            shape = shape_of(group)
+            shape = self._chord_shape_at.get(when)
             if shape is None:
                 continue
             x = self.note_x(float(when), self._playback_ms,
@@ -3294,7 +4445,18 @@ class PlayingScreen:
 
     def _draw_chord_blocks(self, surface: pygame.Surface,
                            layout: _Layout) -> None:
-        """Draw each chord as ONE object with its name on it (Shift+C).
+        """Draw each chord as ONE object with its name on it.
+
+        **Always, not only with the grip cards up.** *"Kannst du es so bauen,
+        dass in der nicht Chord-Ansicht beim Tab alles wie in der
+        Chordansicht markiert wird, nur dass oben der Chord selbst
+        wegfaellt."* This file argued the other way -- "cards and blocks are
+        one idea, and two keys for two halves of an answer is how a panel
+        ends up with settings nobody can find" -- and the player, who is the
+        one reading it, says they are two things. The reasoning was not
+        measured and was not his; one sentence from the person looking at
+        the screen outranks it. `Shift+C` is the CARDS now, which is the
+        half that costs room at the top.
 
         Six fret numbers spread down six lanes are not a shape. A block that
         spans the strings says "this is one grip" before a single number has
@@ -3305,8 +4467,6 @@ class PlayingScreen:
         at the block's LEADING edge, because that is the moment the hand has
         to be ready -- the same reason a note's leading edge is its time.
         """
-        if not self._chord_mode:
-            return
         blocks = self._chord_blocks_in_view(layout)
         if not blocks:
             return
@@ -3361,6 +4521,35 @@ class PlayingScreen:
             return 12
         from pickhero.ui.chord_view import card_size
         return 12 + 2 * (card_size(CHORD_CARD_SCALE)[0] + CHORD_CARD_GAP) + 8
+
+    @property
+    def _chord_mode(self) -> bool:
+        """Whether the grip CARDS are up. They are what costs room."""
+        return self._chord_level >= CHORD_CARDS
+
+    @property
+    def _chord_marks(self) -> bool:
+        """Whether the blocks and the chord names are drawn."""
+        return self._chord_level >= CHORD_BLOCKS
+
+    def _step_chord_level(self) -> None:
+        """Shift+C: blocks -> grips and blocks -> nothing -> round again.
+
+        *"Koennen wir die Chordsgruppierung in der Hybrid view auch ein und
+        ausschaltbar machen?"* One key, because it is one idea.
+
+        It steps UP the ladder rather than down, so that from the default --
+        the blocks, which is what ships -- the FIRST press puts the grips up,
+        which is what Shift+C has meant all along. Stepping down would have
+        taken the marking away on a press whose whole history is "show me
+        more", and a key that does the opposite of what it used to is worse
+        than a key nobody can find.
+        """
+        self._chord_level = (self._chord_level + 1) % (CHORD_CARDS + 1)
+        if hasattr(self._config, "chord_view"):
+            self._config.chord_view = self._chord_level
+            self._config.save()
+        self._say(f"Chords: {CHORD_LEVEL_NAMES[self._chord_level]}")
 
     def _draw_chord_cards(self, surface: pygame.Surface,
                           layout: _Layout) -> None:
@@ -3436,9 +4625,9 @@ class PlayingScreen:
         Ctrl+Shift has to be tested before Ctrl, or the wider step can never
         be reached.
         """
-        if mods & pygame.KMOD_CTRL and mods & pygame.KMOD_SHIFT:
+        if mods & CTRL_MODS and mods & pygame.KMOD_SHIFT:
             self._adjust_mp3_offset(direction * MP3_OFFSET_JUMP_MS)
-        elif mods & pygame.KMOD_CTRL:
+        elif mods & CTRL_MODS:
             self._adjust_mp3_offset(direction * MP3_OFFSET_COARSE_MS)
         elif mods & pygame.KMOD_SHIFT:
             self._adjust_mp3_offset(direction * MP3_OFFSET_STEP_MS)
@@ -3465,21 +4654,72 @@ class PlayingScreen:
         for player in self._midi_all():
             player.seek(self._backing_ms(self._playback_ms))
 
+    def set_simplify(self, simple: bool, drops: tuple[int, int],
+                     written=None) -> None:
+        """Say whether this song is the easier reading, and what it drops.
+
+        `drops` is (notes an easier reading leaves out, notes written) of the
+        FULL song, so the panel can answer "is it worth it here" before the
+        song is reloaded -- on a solo the honest answer is "two notes", and
+        a player is better off reading that than discovering it.
+        """
+        self._simplified = bool(simple)
+        self._simplify_drops = drops
+        # `written` is the song before the doublings were left out -- the same
+        # NoteEvent objects, which is what lets `current_run` tell a note the
+        # easier reading dropped from one the player simply missed.
+        if written is not None:
+            self._written_timeline = written
+
     def set_track_options(self, options: list[tuple[int, str]],
-                          current: int | None) -> None:
-        """Tell the screen which tracks exist, so it can offer them."""
+                          current: int | None,
+                          merge: list | None = None,
+                          hidden: dict | None = None,
+                          names: dict | None = None) -> None:
+        """Tell the screen which tracks exist, so it can offer them.
+
+        `merge` is the tracks this song is being played as, most important
+        first, or empty for the ordinary single-track song. `_track_index`
+        stays the PRIMARY whichever it is, so the picker's `*` marks a row
+        that exists -- what the merge changes is which rows carry a number.
+
+        `hidden` is the copies left out of `options`, mapped to the track
+        each one copies, and `names` names every track in the file. A row
+        that simply vanishes is indistinguishable from a reader that stopped
+        working, so the panel says what it left out and why.
+        """
         self._track_options = list(options)
         self._track_index = current
+        self._merge_tracks = [int(i) for i in (merge or [])]
+        self._merge_picked = list(self._merge_tracks)
+        self._hidden_tracks = {int(k): int(v) for k, v in (hidden or {}).items()}
+        self._track_names = {int(k): str(v) for k, v in (names or {}).items()}
         self._track_menu_cursor = next(
             (i for i, (idx, _) in enumerate(self._track_options) if idx == current), 0
         )
 
+    def run_track_id(self) -> int:
+        """The track a run of this arrangement is recorded under.
+
+        A merged part is not the notes of the track it leads with, so it
+        cannot share that track's id: a stored run carries its track, and
+        `runs.py` refuses to DRAW a run of another track against these notes
+        -- which is exactly right here and only works if the two are told
+        apart. See `tabs/merge.merged_track_id`.
+        """
+        if len(self._merge_tracks) >= 2:
+            from pickhero.tabs.merge import merged_track_id
+            return merged_track_id(int(self._merge_tracks[0]))
+        return int(self._track_index or 0)
+
     def _open_track_menu(self) -> None:
         if len(self._track_options) > 1:
             self._track_menu_open = not self._track_menu_open
+            if self._track_menu_open:
+                self._merge_picked = list(self._merge_tracks)
 
     def _handle_track_menu_event(self, event: pygame.event.Event):
-        """Arrow keys and Enter while the picker is open. Returns a result or None."""
+        """Arrow keys, M and Enter while the picker is open. Returns a result or None."""
         if event.type != pygame.KEYDOWN:
             return None
         count = len(self._track_options)
@@ -3489,10 +4729,27 @@ class PlayingScreen:
             self._track_menu_cursor = (self._track_menu_cursor - 1) % count
         elif event.key in (pygame.K_DOWN, pygame.K_RIGHT):
             self._track_menu_cursor = (self._track_menu_cursor + 1) % count
+        elif event.key == pygame.K_m:
+            # The press ORDER is the priority, which is the whole of what the
+            # player asked for -- *"Spur 3 ist die Hauptspur"*. So a row is
+            # appended rather than inserted, and pressing M again takes it
+            # out, because a list you can only add to is one wrong press from
+            # having to close the panel and start again.
+            idx = self._track_options[self._track_menu_cursor][0]
+            if idx in self._merge_picked:
+                self._merge_picked.remove(idx)
+            else:
+                self._merge_picked.append(idx)
         elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
             self._track_menu_open = False
+            if len(self._merge_picked) >= 2:
+                if self._merge_picked != self._merge_tracks:
+                    return ("select_merge", list(self._merge_picked))
+                return None
             chosen = self._track_options[self._track_menu_cursor][0]
-            if chosen != self._track_index:
+            if chosen != self._track_index or self._merge_tracks:
+                # Leaving a merge for a plain track is a change even when the
+                # index is the one it led with.
                 return ("select_track", chosen)
         return None
 
@@ -3501,24 +4758,78 @@ class PlayingScreen:
         font = _get_font("arial", 18)
         title = _get_font("arial", 15)
         rows = [label for _, label in self._track_options]
-        width = max([font.size(r)[0] for r in rows] + [240]) + 40
-        row_h = 28
-        height = row_h * len(rows) + 52
+        # The merge line wins: it says what Enter will DO, where the hidden
+        # copies are a standing fact about the file. One note row either way,
+        # so neither can resize the panel -- see track_menu_box.
+        note = self._merge_line() or self._duplicate_line()
+        row_h = TRACK_MENU_ROW_H
+        width, height = track_menu_box([font.size(r)[0] for r in rows], len(rows))
         x = int(surface.get_width() / 2 - width / 2)
         y = int(surface.get_height() / 2 - height / 2)
 
         pygame.draw.rect(surface, t.menu_bg, (x, y, width, height))
         pygame.draw.rect(surface, t.hud_accent, (x, y, width, height), 2)
-        surface.blit(title.render("Track  (up/down, Enter, Esc)", True, t.hud_text),
-                     (x + 16, y + 12))
+        surface.blit(title.render("Track  (up/down, M combines, Enter, Esc)",
+                                  True, t.hud_text), (x + 16, y + 12))
         for i, (idx, label) in enumerate(self._track_options):
             row_y = y + 40 + i * row_h
             if i == self._track_menu_cursor:
                 pygame.draw.rect(surface, t.menu_selected_bg,
                                  (x + 8, row_y - 2, width - 16, row_h))
-            mark = "*" if idx == self._track_index else " "
+            # The PRIORITY, not a tick: 1) is the main part and every later
+            # number only fills the bars nobody before it played. A tick
+            # would say which tracks and not which wins, which is the one
+            # thing about a merge that has to be readable.
+            if idx in self._merge_picked:
+                mark = f"{self._merge_picked.index(idx) + 1})"
+            elif idx == self._track_index:
+                mark = " * "
+            else:
+                mark = "   "
             surface.blit(font.render(f"{mark} {label}", True, t.hud_text),
                          (x + 16, row_y))
+        # Both notes are drawn in a block whose room is reserved either way,
+        # so pressing M or E cannot resize the panel the list is being read
+        # in -- see track_menu_box.
+        if note:
+            surface.blit(self._fit_line(title, note, width - 32, t.hud_accent),
+                         (x + 16, y + 40 + row_h * len(rows) + 4))
+
+    def _merge_line(self) -> str:
+        """What Enter will do with the marked rows, in words.
+
+        A panel that shows marks and not their consequence is a panel the
+        player has to press Enter to understand -- and Enter here reloads the
+        song.
+        """
+        picked = self._merge_picked
+        if not picked:
+            return ""
+        names = {idx: label for idx, label in self._track_options}
+        if len(picked) < 2:
+            return f"merge: {names.get(picked[0], picked[0])} — mark a second track with M"
+        first = names.get(picked[0], picked[0])
+        rest = ", ".join(str(names.get(i, i)) for i in picked[1:])
+        return f"merge: {first} — empty bars filled from {rest}"
+
+    def _duplicate_line(self) -> str:
+        """Which identical copies the list is leaving out, in words.
+
+        Two guitarists are regularly written down as two tracks of the same
+        part -- note for note, 513 of them on the file this came from -- and
+        a picker offering both asks a question with one answer. The copy is
+        hidden; it is SAID, because a row that simply vanishes cannot be
+        told apart from a reader that stopped working, and because the
+        numbers then have a gap in them that nothing else would explain.
+        """
+        hidden = self._hidden_tracks
+        if not hidden:
+            return ""
+        if len(hidden) == 1:
+            copy, original = next(iter(hidden.items()))
+            name = self._track_names.get(copy, "")
+            return f"{copy + 1}. {name} hidden — same notes as {original + 1}."
+        return f"{len(hidden)} identical copies hidden"
 
     def _cycle_timing_window(self) -> None:
         """Step through how much timing slack a hit gets (G)."""
@@ -4113,17 +5424,22 @@ class PlayingScreen:
             # before the green the player reported as distracting. It was not
             # a glitch; it was the app showing a state it had no business
             # showing.
+            verdict_colour = None
             if self._audio_enabled and self._matcher is not None:
-                past_hit_zone = (self._matcher.get_note_state(note)
-                                 is not MatchType.PENDING)
+                state = self._matcher.get_note_state(note)
+                past_hit_zone = state is not MatchType.PENDING
+                name = _TAB_VERDICT_COLOURS.get(state)
+                if name is not None:
+                    verdict_colour = getattr(t, name)
             else:
                 # Nothing is coming to decide it, so the clock is the only
                 # answer there is.
                 past_hit_zone = note.timestamp_ms < self._playback_ms
             if self._audio_enabled:
-                color = self._feedback.get_note_color(
+                color = self._drained(note, self._feedback.get_note_color(
                     note, base_color, self._playback_ms, past_hit_zone,
-                )
+                    verdict_colour,
+                ))
             else:
                 color = dimmed(base_color) if past_hit_zone else base_color
 
@@ -4212,8 +5528,13 @@ class PlayingScreen:
 
     # -- What the HUD says, as data, so it can be tested without a screen --
 
-    def tuning_segments(self) -> list[tuple[str, str]]:
-        """The tunings worth offering, as (notes, role) low to high.
+    def tuning_segments(self) -> list[tuple[str, str, int]]:
+        """The tunings worth offering, as (notes, role, shift) low to high.
+
+        The SHIFT is what makes the strip clickable: a choice you can press
+        has to carry what it chooses, and deriving it a second time from the
+        letters would be two readers of one list -- the fault this file has
+        paid for at the repeats, at the transpose and at the shifted keys.
 
         Role is "played", "written", "both" or "other", and the drawing turns
         that into a colour and a star. One line, six letters a tuning, so the
@@ -4265,7 +5586,7 @@ class PlayingScreen:
                 role = "written"
             else:
                 role = "other"
-            out.append(("".join(notes), role))
+            out.append(("".join(notes), role, shift))
         return out
 
     def _latency_line(self) -> tuple[str, str] | None:
@@ -4334,6 +5655,9 @@ class PlayingScreen:
                        if self._songsterr_id() else
                        "   |   no Songsterr link (Ctrl+U pastes one)")
                     + "   |   Alt+S changes it", "hud_accent"))
+        source_video = self._source_video_line()
+        if source_video:
+            out.append((f"SYNC   {source_video}", "hud_text"))
         latency = self._latency_line()
         if latency:
             out.append(latency)
@@ -4348,6 +5672,36 @@ class PlayingScreen:
             if beyond:
                 out.append((beyond, "feedback_close"))
         return out
+
+    def _source_video_line(self) -> str:
+        """Which recording Songsterr's bar map was timed against.
+
+        The cheapest sync fix a song can have, and it was unreadable: the
+        video id has been in the map cached beside the tab since the
+        download screen first wrote one, `main_entry` says in its own
+        docstring that it is *"the video to take"*, and nothing showed it.
+
+        It is also the answer to *"wieso haben die Songs bei Songsterr mit
+        MP3 Background nicht das gleiche Problem?"* -- their player plays
+        that video, so there is no constant to find and nothing missing to
+        bridge. `Ctrl+C` copies the screen, so the URL is reachable from
+        here without a text field.
+
+        Read ONCE per song: the panel is redrawn every frame while it is
+        open and this touches the disk.
+        """
+        if self._source_video is None:
+            self._source_video = ""
+            if self._song_path:
+                from pickhero.tabs import songsterr
+                try:
+                    self._source_video = songsterr.source_video_line_for(
+                        self._song_path, len(self._timeline.measures))
+                except Exception:              # noqa: BLE001
+                    # A detail line is never worth losing the panel over,
+                    # which is the rule `describe_tab` already follows.
+                    self._source_video = ""
+        return self._source_video
 
     def _recording_sync_line(self) -> str:
         """Where the RECORDING's sync stands, when nothing has just measured.
@@ -4366,12 +5720,24 @@ class PlayingScreen:
         if not self._mp3_path():
             return ""                      # no recording, nothing to line up
         points = self._mp3_anchors()
-        if not points:
+        fixes = self._mp3_corrections()
+        if not points and not fixes:
             return ("SYNC   the recording is NOT lined up yet — "
                     "Ctrl+S measures it")
+        if not points:
+            # Corrected by ear and never measured, which is a state of its
+            # own: `Ctrl+S` would not replace anything, it would do the
+            # measuring for the first time.
+            return (f"SYNC   lined up by ear only: {len(fixes)} correction(s)"
+                    f"   |   Ctrl+S measures it")
         covered = format_time(max(t for t, _ in points))
-        return (f"SYNC   lined up: {len(points)} sync points out to {covered}"
-                f"   |   Ctrl+S measures again")
+        by_ear = (f", {len(fixes)} correction(s) by ear" if fixes else "")
+        # WHICH measurement, because the two are followed differently: a
+        # made map may bend as far as a held bar needs, a found one may not.
+        made = getattr(self._config, "mp3_map_is_made", None)
+        how = ("made" if made and made(self._song_key) else "heard")
+        return (f"SYNC   lined up ({how}): {len(points)} measured points "
+                f"out to {covered}{by_ear}   |   Ctrl+S measures again")
 
     def _toggle_sync_block(self) -> None:
         """S: show what is going on with the sound, or put it away again."""
@@ -4403,6 +5769,13 @@ class PlayingScreen:
                 and getattr(self._audio_capture, "dropped_buffers", 0)):
             out.append((f"Audio dropouts: {self._audio_capture.dropped_buffers}"
                         "  — close other programs", "feedback_miss"))
+        # A recording nobody can see running is a recording nobody stops, and
+        # it writes 88 kB a second. In the streak colour rather than the
+        # accent: half this panel is already drawn in the accent, and this is
+        # a state the player has switched on rather than a reading.
+        take = self.take_line()
+        if take:
+            out.append((take, "feedback_streak"))
         return out
 
     def footer_segments(self) -> list[tuple[str, str]]:
@@ -4461,26 +5834,63 @@ class PlayingScreen:
         # the outside somehow. One coloured word is the whole signal.
         sync_colour = ("feedback_close" if self._beyond_sync_line()
                        else on if self._show_sync else off)
+        skip = self._skip_offer()
         return [
             ("SPACE: play/pause", on if self._playing else off),
             (f"PgDn/PgUp: Tempo {meta.tempo} BPM ({pct}%)",
              on if pct != 100 else off),
             (f"A: Audio {'on' if self._audio_enabled else 'off'}",
              on if self._audio_enabled else off),
-            (f"B: Backing {backing}", on if backing == "on" else off),
-            (f"Shift+B: My Backing {guide}", on if guide == "on" else off),
+            (f"B: My Part {guide}", on if guide == "on" else off),
+            (f"Shift+B: Band {backing}", on if backing == "on" else off),
             (mp3, on if mp3.endswith("on") else off),
             (f"+/- Size ({size})", on if sized else off),
             (f"G: {window} ms",
              on if window != int(config_module.Config().timing_window_ms)
              else off),
-            (f"Shift+C: Chords {'on' if self._chord_mode else 'off'}",
-             on if self._chord_mode else off),
+            (f"Shift+C: Chords {CHORD_LEVEL_NAMES[self._chord_level]}",
+             on if self._chord_level != CHORD_BLOCKS else off),
             (f"Shift+T: View {VIEW_SHORT[self._view]}", off),
-            ("E: Skip", on if self._rest_hud_text() else off),
+            (self._skip_label(skip), on if skip else off),
             ("S: Sync", sync_colour),
             ("H: help", on if self._show_help else off),
-        ]
+        ] + (
+            # Wait mode can stop the picture dead and said so nowhere a
+            # player can read while playing: only in H and in the settings
+            # screen, both of which are shut. It cost a week -- two run logs
+            # of "the bar hangs, then moves briefly, then hangs", a laptop
+            # restarted twice, and `wait_mode True` in both. And because it
+            # is stored rather than per song, one accidental press holds
+            # every song over every restart, which is why it read as a
+            # machine fault rather than a setting.
+            #
+            # Only while it is ON, the same rule as Q beside it: an entry
+            # that would say "off" on every song ever played is the
+            # wallpaper this footer was cut down to remove, and "off" is
+            # the state that needs no explaining. Appearing IS the signal.
+            [("W: Wait on", on)]
+            if self._wait_mode else []
+        ) + ([("Q: Simple on", on)] if self._simplified else []) + (
+            # The same rule as W and Q beside it: an entry that would say
+            # "wsola" on every song ever played is the wallpaper this footer
+            # was cut down to remove, and the default is the state that needs
+            # no explaining. Appearing IS the signal -- and this footer has
+            # already cost a row of music once by wrapping to a second line.
+            [(f"Shift+X: Stretch {self._stretch_engine()}", on)]
+            if self._stretch_engine() != timestretch.DEFAULT_ENGINE else []
+        )
+
+    def _simplify_help(self) -> str:
+        """What Q is set to AND what it is worth on this song."""
+        drop, total = self._simplify_drops
+        if not total:
+            return "—"
+        share = f"{100 * drop / total:.0f} %"
+        if self._simplified:
+            return f"on — {drop} of {total} notes left out ({share})"
+        if not drop:
+            return "off — nothing is doubled here"
+        return f"off — would leave out {drop} of {total} ({share})"
 
     @staticmethod
     def _fit_line(font, text: str, width: int, colour) -> pygame.Surface:
@@ -4515,15 +5925,35 @@ class PlayingScreen:
         colour: an entry lights up when the thing it names is not at rest,
         and that is the whole reason the line is worth the space it takes.
         """
+        return self._footer_geometry(layout.screen_w, layout.screen_h, segments)
+
+    def _footer_geometry(self, w: int, h: int, segments=None):
+        """The same answer from a bare width and height.
+
+        The strip along the bottom stacks on the footer and has to know where
+        it starts before there is a layout to ask -- and a second copy of the
+        wrapping would be two answers to one question, which is how the footer
+        and the sync panel came to be drawn over each other.
+        """
         segments = (self.footer_segments() if segments is None else segments)
-        w = layout.screen_w
         for size in self.FOOTER_FONT_SIZES:
             font = _get_font("arial", size)
             rows = _wrap_segments(font, segments, w - 16)
             if len(rows) == 1:
                 break
         line_h = font.get_height() + 2
-        return font, rows, line_h, layout.screen_h - 4 - line_h * len(rows)
+        return font, rows, line_h, h - 4 - line_h * len(rows)
+
+    @property
+    def links(self) -> clickable.Links:
+        """The underlined keys a click may land on, for the App to ask.
+
+        The run comparison owns the whole screen while it is up, so its
+        footer's keys are the ones on offer -- the same rule its keyboard and
+        mouse already follow, and the reason this is a property rather than
+        the attribute.
+        """
+        return self._stats.links if self._stats.open else self._links
 
     def _blit_footer_lines(self, surface: pygame.Surface,
                            layout: _Layout) -> int:
@@ -4536,6 +5966,11 @@ class PlayingScreen:
 
         Returns the y the block STARTS at, because whatever stacks above it
         has to know where it ends.
+
+        Every key word in it is underlined and clickable. The entry is parsed
+        with its key LEADING, which is the convention this line has always
+        followed -- so "E: Skip" is a button without anything being declared
+        twice, and a thirteenth entry added later is one too.
         """
         t = get_theme()
         font, rows, line_h, top = self._footer_block(layout)
@@ -4544,9 +5979,8 @@ class PlayingScreen:
             width = _segments_width(font, row)
             x = layout.screen_w // 2 - width // 2
             for text, colour in row:
-                drawn = font.render(text, True, getattr(t, colour))
-                surface.blit(drawn, (x, y))
-                x += drawn.get_width()
+                x += clickable.blit(surface, font, text, x, y,
+                                    getattr(t, colour), self._links, lead=True)
             y += line_h
         return top
 
@@ -4568,9 +6002,766 @@ class PlayingScreen:
         # are not reading while you are lining a recording up.
         #
         # What IS counted is the one-line status note above it, and a gap.
-        bottom = footer_top - 18 - 12
+        bottom = footer_top - 18 - 6 - strip.STRIP_BAND
         top = self._hud_top_used() + TAB_TOP_GAP
         return top, max(1, bottom - top)
+
+    # -- The strip along the bottom ---------------------------------------
+
+    def _take_strip_loop(self) -> None:
+        """Turn a right-drag across the strip into a loop, and go there.
+
+        Three things happen and the fourth deliberately does not: the markers
+        are set, the loop is switched on, and the song jumps to the start of
+        the passage -- **but nothing starts playing.** *"Loop setzen,
+        hinspringen, warten."* A view that began playing the moment the
+        button came up would spend the first seconds of the passage while the
+        fretting hand was still on its way to the mouse, and score them as
+        missed.
+
+        A drag shorter than `_enforce_min_loop` allows is left to that rule;
+        a click without a drag is not a passage and does nothing at all,
+        because the right button is also how a mouse gets put down.
+        """
+        first, last = self._strip_loop_from, self._strip_loop_to
+        self._strip_loop_from = self._strip_loop_to = None
+        if first is None or last is None or abs(last - first) < 1.0:
+            return
+        self.take_passage(min(first, last), max(first, last))
+
+    def take_passage(self, start_ms: float, end_ms: float) -> None:
+        """Loop this stretch, go to its start, and wait there.
+
+        One implementation, because two things now mark a passage -- the
+        strip under the song and the comparison of two runs -- and a second
+        copy would be a second answer to what marking one means.
+        """
+        # The old END has to go first. `_set_loop_start` swaps the two when
+        # the new start is past the end still standing, so marking a LATER
+        # passage than the one already looped came out as a loop from the old
+        # end to the new start -- a stretch nobody chose. Found by walking
+        # from one mistake to the next one after it.
+        self._loop_end_ms = None
+        self._set_loop_start(start_ms)
+        self._set_loop_end(end_ms)
+        self._loop_enabled = True
+        if self._playing:
+            self.toggle_play()          # land with the hands free
+        self.seek(self._loop_start_ms)
+        self._say(self.passage_keys("Loop set"))
+
+    def passage_keys(self, lead: str) -> str:
+        """What to press once a passage has been marked.
+
+        *"Zurueck geht es nicht -> ESC beendet den Song."* Landing a passage
+        CLOSES the stats overlay -- rightly, because marking one is how you
+        get to play it -- and the only thing on screen then was "SPACE plays
+        it". So the two keys that carry on from there were reachable and
+        unnamed, and the key under his finger was the one that leaves the
+        song. One sentence, said by every path that marks a passage.
+        """
+        return f"{lead} — SPACE plays it · Shift+P drills it · Shift+D Stats"
+
+    # -- the drill --------------------------------------------------------
+
+    def start_drill(self, start_ms: float, end_ms: float,
+                    where: str = "") -> None:
+        """Walk this passage up the ladder: slow, twice clean, faster.
+
+        Everything the drill needs was already here -- the loop, the practice
+        speed, the wait-mode landing and a verdict per note. What is new is
+        the SESSION over the top of them, which is `pickhero/drill.py`.
+        """
+        if self._drill is not None and not self._drill.finished:
+            # Restore the speed from the drill being replaced, or the second
+            # drill would remember the first one's ladder step as "normal".
+            self.set_tempo_factor(self._drill.restore_tempo, by_hand=False)
+        self._drill = drill_mod.Drill(
+            start_ms=start_ms, end_ms=end_ms, where=where,
+            restore_tempo=self._tempo_factor)
+        self.take_passage(start_ms, end_ms)
+        self.set_tempo_factor(self._drill.tempo, by_hand=False)
+        self._say(f"Drill — SPACE plays it at "
+                  f"{int(round(self._drill.tempo * 100))} %")
+
+    def _drill_step(self, delta: int) -> None:
+        """Move the drill's ladder step because the PLAYER said so.
+
+        The speed moves through `set_tempo_factor(by_hand=False)`, or the
+        drill would end itself on the very keypress that is meant to steer
+        it -- which is the whole point of that flag.
+        """
+        if self._drill is None or self._drill.finished:
+            return
+        if not self._drill.move_step(delta):
+            self._say("Drill — already at the "
+                      + ("top" if delta > 0 else "bottom") + " of the ladder")
+            return
+        self.set_tempo_factor(self._drill.tempo, by_hand=False)
+        self._say(f"Drill — {int(round(self._drill.tempo * 100))} %, "
+                  f"{drill_mod.CLEAN_PASSES} clean passes from here")
+
+    def has_loop(self) -> bool:
+        """Is there a stretch set for `Shift+P` to walk up the ladder.
+
+        One definition, because the stats overlay has to ask the same
+        question before it decides what `Shift+P` is pointing AT -- and two
+        readings of "is a loop set" is how one of them comes to drill
+        something the other says is not there.
+        """
+        start, end = self._loop_start_ms, self._loop_end_ms
+        return start is not None and end is not None and end > start
+
+    def drill_current_loop(self) -> bool:
+        """Walk the loop that is SET up the ladder. True when it started.
+
+        *"Wie kann ich im Drill mit dem Zeiger wohin springen, um zu
+        markieren?"* -- the keys for that already existed: the arrows move
+        the playhead by a beat, a bar or thirty seconds, and `I` and `O` set
+        the ends. What was missing is the one that drills what they marked,
+        so this is a way IN to the ladder and not a second way to mark a
+        passage: `start_drill` is the same call `Shift+N` makes in the stats
+        overlay.
+
+        It ANSWERS rather than only refusing, because the stats overlay
+        covers this screen's status note: a refusal said here while that is
+        up is a sentence nobody can see, which is exactly how this key came
+        back as *"funktioniert nicht"*.
+        """
+        if not self.has_loop():
+            self._say("Set a loop first — I and O, or right-drag the strip")
+            return False
+        start, end = self._loop_start_ms, self._loop_end_ms
+        self.start_drill(start, end, self._bars_between(start, end))
+        return True
+
+    def _bars_between(self, start_ms: float, end_ms: float) -> str:
+        """"bars 12-14" for a stretch of song, or empty where it has none."""
+        measures = getattr(self._timeline, "measures", None) or []
+        inside = [m.index for m in measures
+                  if m.end_ms > start_ms and m.start_ms < end_ms]
+        if not inside:
+            return ""
+        first, last = min(inside) + 1, max(inside) + 1
+        return f"bar {first}" if first == last else f"bars {first}-{last}"
+
+    def _end_drill(self, note: str = "", restore: bool = True) -> None:
+        """Stop the drill and put the practice speed back.
+
+        `restore` is false where the speed is the very thing being set by
+        hand: putting it back there would undo the keypress that ended the
+        drill, which is a key that looks broken.
+        """
+        if self._drill is None:
+            return
+        back = self._drill.restore_tempo
+        self._drill = None
+        # A breath left standing would hold a song with no drill in it.
+        if self._breath_s > 0.0:
+            self._release_breath()
+        if restore and abs(back - self._tempo_factor) > 1e-6:
+            self.set_tempo_factor(back, by_hand=False)
+        if note:
+            self._say(note)
+
+    def _hold_breath(self, seconds: float = LOOP_BREATH_S) -> None:
+        """Stand still where the song is for `seconds`.
+
+        The recording is SUSPENDED rather than stopped: `pause` means the
+        next start is a `play(start=)`, which decodes the file up to that
+        point -- seconds of frozen picture four minutes into a song, and this
+        happens at every turn of a loop a few seconds long. `set_suspended`
+        costs nothing and its position stands still while it is held, so
+        nothing has to be seeked again when the breath is over.
+
+        The MIDI backing needs nothing: it only sounds where `update()` plays
+        its events, and the breath returns before that.
+        """
+        self._breath_s = seconds
+        for player in self._midi_all():
+            player.pause()
+        if self._mp3_player is not None:
+            self._mp3_player.set_suspended(True)
+
+    def _rewind_for_pause(self) -> float | None:
+        """Give up to `PAUSE_REWIND_ONSETS` onsets back, at most a bar.
+
+        Returns where we were. None when nothing was given back, and that is
+        most of the reasons:
+
+        * the count-in is running, so there is no run to rewind into;
+        * a seek chose this spot and nothing has been played since, so a
+          key must not undo the key before it;
+        * there are not that many onsets behind the playhead yet;
+        * the last bar holds no stroke at all -- a pause inside a rest, where
+          there is nothing to count into and nothing to give back;
+        * a loop is on and its start is already in front of the target --
+          rewinding past it would be undone by the loop on the next frame.
+
+        *"Wenn dazwischen leere Takte sind, dann macht das keinen Sinn.
+        Spring max. einen Takt zurueck und wenn es geht mind. 3 Toene."*
+        Three onsets back can be half a minute of rest -- the material to
+        hand holds inner rests of 12 s and outros of 52 -- and giving that
+        back is not giving a passage back, it is losing your place. So the
+        bar is a CAP and three onsets is the aim: the earliest onset still
+        inside the cap wins, which also means the landing is always ON a
+        note rather than in a hole.
+
+        Onsets are read off the notes the SCREEN shows: a note a filter hides
+        is not an onset the player can see, so it cannot be one of the three
+        they are counting back.
+        """
+        was = self._playback_ms
+        if was <= 0.0:
+            return None
+        # Not spent here. A resume is not playing: seek, resume, play
+        # nothing, pause, resume -- and the player still has not left the
+        # spot they chose, so there is nothing to give back.
+        if self._position_chosen:
+            return None
+        onsets = sorted({n.timestamp_ms for n in self._timeline.notes
+                         if n.timestamp_ms < was
+                         and self._note_passes_filter(n)})
+        if len(onsets) < PAUSE_REWIND_ONSETS:
+            return None
+        # The hard floor: a place the song is not allowed to be. The cap is
+        # softer -- it chooses which onsets are reachable, and the lead-in is
+        # then allowed to step past it, because a quarter of a second is not
+        # music and landing ON the onset would have the note due the instant
+        # the countdown ends. That is what PAUSE_REWIND_LEAD_MS was measured
+        # to prevent.
+        floor = 0.0
+        if self._loop_start_ms is not None and self._loop_enabled:
+            floor = max(floor, self._loop_start_ms)
+        cap = floor
+        bar = self._bar_ms_at(was)
+        if bar is not None:
+            cap = max(cap, was - bar)
+        reachable = [t for t in onsets[-PAUSE_REWIND_ONSETS:] if t >= cap]
+        if not reachable:
+            return None
+        target = max(floor, reachable[0] - PAUSE_REWIND_LEAD_MS)
+        if target >= was:
+            return None
+        self._playback_ms = target
+        # A rewind CHOOSES this spot in exactly the sense a seek does -- the
+        # app put the playhead here and the player has not played since -- so
+        # it arms the same flag, and a strike spends it. Without that every
+        # further resume rewound again from the spot the last one landed on:
+        # measured, five pause/resumes with nothing played went 2.57 bars
+        # back, and one press of space too early during the count-in cost a
+        # whole bar. *"Ab und zu springt es weiter zurueck."*
+        self._position_chosen = True
+        self._pause_rewinds += 1
+        return was
+
+    def _release_breath(self) -> None:
+        """Start the passage again: the backing, then the clocks.
+
+        The anchor is ARMED here and taken on the next frame, which is the
+        one instant where song time and audio time both describe the present.
+        Without it every strike of the pass would be out by the whole breath.
+        """
+        self._breath_s = 0.0
+        for player in self._midi_all():
+            player.seek(self._backing_ms(self._playback_ms))
+        if self._mp3_player is not None and self._mp3_plays():
+            self._mp3_player.set_suspended(False)
+        if self._audio_enabled and self._playing:
+            self._reanchor_audio_clock()
+
+    def _drill_marks(self) -> str:
+        """The verdicts of the drilled passage, as run characters.
+
+        Built through `runs.encode` rather than counted here, so the
+        drill, the stored history and "most frequent errors" cannot come to
+        mean different things by a mistake.
+        """
+        if self._matcher is None or self._drill is None:
+            return ""
+        marks = []
+        for note in self._timeline.notes:
+            if not (self._drill.start_ms <= note.timestamp_ms
+                    < self._drill.end_ms):
+                continue
+            kind = _RUN_VERDICT.get(self._matcher.get_note_state(note))
+            checked = kind is not None and not self._matcher.unreliable(note)
+            marks.append((kind, checked))
+        return runs.encode(marks)
+
+    def _drill_pass(self) -> None:
+        """Score the pass that has just ended, at the loop turn.
+
+        Called BEFORE `forget_from` spends the verdicts, which is the whole
+        reason this lives in the loop branch rather than anywhere tidier.
+        """
+        if self._drill is None or self._drill.finished:
+            return
+        step_before = self._drill.step
+        wrong, judged = drill_mod.count(self._drill_marks())
+        outcome = self._drill.record(wrong, judged)
+        if outcome == drill_mod.NOTHING:
+            self._say("Drill: nothing was heard that time — is the audio on?")
+            return
+        # The HUD line above the staff already says the passage, the speed
+        # and how far along -- so what is left to SAY is what this one pass
+        # was. A note repeating what is already on screen is the wallpaper
+        # the HUD was cut down to remove.
+        if outcome == drill_mod.WRONG:
+            plural = "" if wrong == 1 else "s"
+            self._say(f"{wrong} note{plural} wrong of {judged} — again")
+            return
+        if self._drill.finished:
+            where = f"{self._drill.where} " if self._drill.where else ""
+            self._end_drill(f"Drill done — {where}clean at 100 %")
+            return
+        if self._drill.step != step_before:
+            self.set_tempo_factor(self._drill.tempo, by_hand=False)
+            self._say(f"Clean — up to {int(round(self._drill.tempo * 100))} %")
+            return
+        self._say(f"Clean — {self._drill.clean} of "
+                  f"{drill_mod.CLEAN_PASSES} at this speed")
+
+    def _strip_rect(self, w: int, h: int) -> pygame.Rect:
+        """The whole band: the numbers and the miniature side by side.
+
+        Stacked on the MEASURED top of the footer rather than at a fixed
+        height, because the footer wraps -- that is the fault this screen has
+        already been fixed for twice, at the sync panel and at the completion
+        overlay. What the band takes out of the music is a constant; where it
+        is drawn is measured.
+        """
+        _, _, _, footer_top = self._footer_geometry(w, h)
+        top = footer_top - strip.STRIP_GAP - strip.STRIP_HEIGHT
+        return pygame.Rect(strip.STRIP_SIDE_PAD, top,
+                           max(1, w - 2 * strip.STRIP_SIDE_PAD),
+                           strip.STRIP_HEIGHT)
+
+    def _strip_has_numbers(self) -> bool:
+        """Whether a column is kept beside the miniature for the score.
+
+        Asked of the AUDIO and not of the score, deliberately, even though it
+        leaves the column blank until the first note is judged. The miniature
+        starts where this column ends, so a column that appeared when the
+        first verdict landed would slide the whole song sideways once, a bar
+        into every run -- and take a drag in progress with it. The only thing
+        that moves it now is `A`, which is a deliberate press.
+
+        With audio off there is no score to come, so the miniature takes the
+        whole width rather than reserving a sixth of it for a blank.
+        """
+        return self._audio_enabled and self._matcher is not None
+
+    def _strip_mini_rect(self, w: int, h: int) -> pygame.Rect:
+        """Just the miniature -- which is the part a click means something in.
+
+        One implementation, asked by the drawing and by the mouse, so a click
+        cannot land somewhere other than where the marker was.
+        """
+        rect = self._strip_rect(w, h)
+        if self._strip_has_numbers():
+            rect = pygame.Rect(rect.x + strip.STRIP_NUMBERS_W, rect.y,
+                               max(1, rect.width - strip.STRIP_NUMBERS_W),
+                               rect.height)
+        return rect
+
+    def _strip_reset(self) -> None:
+        """Drop the painted verdicts; they are rebuilt from the matcher."""
+        self._strip_marks = None
+        self._strip_settled_ms = self._playback_ms
+        self._strip_from_ms = self._playback_ms
+
+    def _strip_base_surface(self, mini: pygame.Rect) -> pygame.Surface:
+        """The song as dots, one per note, in its string's colour.
+
+        Built once per song, size and filter. A four-minute song is a couple
+        of thousand notes and this walks every one of them -- which is exactly
+        the loop `_draw_tab_page` had to move out of the frame, and the reason
+        the result is kept rather than recomputed.
+        """
+        key = (mini.width, mini.height, id(self._timeline),
+               self._filter_signature())
+        if self._strip_base is not None and self._strip_base_key == key:
+            return self._strip_base
+        t = get_theme()
+        base = pygame.Surface((mini.width, mini.height))
+        try:
+            base = base.convert()
+        except pygame.error:
+            pass                    # no display yet; the surface still works
+        base.fill(t.lane_bg_even)
+        notes = [n for n in self._timeline.notes if self._note_passes_filter(n)]
+        for x, y, string in strip.note_dots(notes, self._timeline.duration_ms,
+                                            mini.width, mini.height):
+            base.fill(STRING_COLORS[string],
+                      (x, y - strip.DOT_PX // 2, strip.DOT_PX, strip.DOT_PX))
+        self._strip_base = base
+        self._strip_base_key = key
+        # The verdicts were drawn against the old geometry, so they mean
+        # nothing against this one.
+        self._strip_reset()
+        return base
+
+    _STRIP_VERDICT = {
+        MatchType.HIT: "feedback_hit",
+        MatchType.CLOSE: "feedback_close",
+        MatchType.MISS: "feedback_miss",
+    }
+
+    def _strip_verdict_colour(self, note) -> tuple[int, int, int] | None:
+        if self._matcher is None:
+            return None
+        name = self._STRIP_VERDICT.get(self._matcher.get_note_state(note))
+        if name is None:
+            return None
+        return self._drained(note, getattr(get_theme(), name))
+
+    def _draw_strip(self, surface: pygame.Surface, layout: _Layout) -> None:
+        """Where you are in the song, how it went, and the way to move.
+
+        Three things in one band because they answer one glance: the miniature
+        says where the playing is dense and where the run went wrong, the
+        marker says where you are, and the numbers say how it is going.
+        """
+        t = get_theme()
+        w, h = layout.screen_w, layout.screen_h
+        rect = self._strip_rect(w, h)
+        if rect.top <= 0 or rect.width < 40:
+            return
+        mini = self._strip_mini_rect(w, h)
+        if self._strip_has_numbers():
+            self._blit_strip_numbers(surface, rect)
+
+        base = self._strip_base_surface(mini)
+        surface.blit(base, mini.topleft)
+        self._blit_strip_verdicts(surface, mini)
+        self._blit_strip_loop(surface, mini)
+        self._blit_strip_speed_changes(surface, mini)
+        self._blit_strip_marker(surface, mini)
+        pygame.draw.rect(surface, t.lane_line, mini, 1)
+
+    def _blit_strip_verdicts(self, surface: pygame.Surface,
+                             mini: pygame.Rect) -> None:
+        """The dots that have been judged, recoloured.
+
+        Two halves, and they are separate because they cost differently. A
+        note far enough behind the playhead can no longer change its mind --
+        the hit window, the late window, the chord verdict that trails its
+        strike and the rescue that arrives after the note timed out are all
+        inside `SETTLE_MS` -- so it is painted ONCE onto a layer and never
+        looked at again. What is left is the last second of music, which is a
+        handful of notes, and those are drawn fresh every frame because they
+        are still moving.
+        """
+        if self._matcher is None or not self._audio_enabled:
+            return
+        if self._strip_epoch != self._matcher.verdict_epoch:
+            # Verdicts were thrown away -- a seek's are not, but playing on
+            # from a point spends everything ahead of it, and a loop turn
+            # spends its own bars. The layer is rebuilt from what the matcher
+            # ACTUALLY holds rather than cleared, so the part that survived
+            # survives on screen too. One walk of the song per player action,
+            # never per frame.
+            self._strip_epoch = self._matcher.verdict_epoch
+            self._strip_reset()
+
+        rebuilding = self._strip_marks is None
+        if rebuilding:
+            marks = pygame.Surface(mini.size, pygame.SRCALPHA)
+            try:
+                marks = marks.convert_alpha()
+            except pygame.error:
+                pass                # no display yet; the surface still works
+            self._strip_marks = marks
+        duration = self._timeline.duration_ms
+        settled_to = self._playback_ms - strip.SETTLE_MS
+
+        def paint(note, target, origin):
+            colour = self._strip_verdict_colour(note)
+            if colour is None or not self._note_passes_filter(note):
+                return
+            x, y = strip.dot(note, duration, mini.width, mini.height)
+            target.fill(colour, (origin[0] + x,
+                                 origin[1] + y - strip.DOT_PX // 2,
+                                 strip.DOT_PX, strip.DOT_PX))
+
+        # Settled: painted once onto the layer, by the slice of song that has
+        # crossed the line since the last frame. `get_notes_in_range` is a
+        # bisect, so this never walks from the start of the song -- the loop
+        # that did has now been found in this codebase three times, each one
+        # arriving as "it stutters, and worse the longer the song has run".
+        if rebuilding:
+            # Everything the matcher still has a verdict for, once.
+            for note in self._timeline.get_notes_in_range(0.0, float("inf")):
+                paint(note, self._strip_marks, (0, 0))
+        elif settled_to - self._strip_settled_ms > strip.JUMP_MS:
+            # The clock jumped rather than ran. Step over it: nothing in there
+            # was played, and walking it would be the loop that grows with the
+            # song, found in this codebase three times already.
+            self._strip_settled_ms = settled_to
+            self._strip_from_ms = self._playback_ms
+        elif settled_to > self._strip_settled_ms:
+            for note in self._timeline.get_notes_in_range(
+                    self._strip_settled_ms, settled_to):
+                paint(note, self._strip_marks, (0, 0))
+            self._strip_settled_ms = settled_to
+        surface.blit(self._strip_marks, mini.topleft)
+
+        # The tail that can still change its mind: bounded by SETTLE_MS of
+        # music, never by the length of the song, and drawn fresh every frame
+        # because a rescue may still turn one of them green.
+        for note in self._timeline.get_notes_in_range(
+                max(settled_to, self._strip_from_ms), self._playback_ms):
+            paint(note, surface, mini.topleft)
+
+    def _blit_strip_loop(self, surface: pygame.Surface,
+                         mini: pygame.Rect) -> None:
+        """Shade the looped stretch.
+
+        A loop silently repeating eight bars is the fret-filter trap in
+        another costume, and the strip is the one place that can say "this is
+        the piece of the song you are going round in" by showing it.
+        """
+        t = get_theme()
+        duration = self._timeline.duration_ms
+        drawing = self._strip_loop_from is not None
+        if drawing:
+            first, last = self._strip_loop_from, self._strip_loop_to
+            start, end = min(first, last), max(first, last)
+        elif self._loop_start_ms is None or self._loop_end_ms is None:
+            return
+        else:
+            start, end = self._loop_start_ms, self._loop_end_ms
+        x0 = strip.x_for_ms(start, duration, mini.width)
+        x1 = strip.x_for_ms(end, duration, mini.width)
+        width = max(1, int(x1 - x0))
+        shade = pygame.Surface((width, mini.height), pygame.SRCALPHA)
+        shade.fill(t.loop_region if (self._loop_enabled or drawing)
+                   else t.loop_region_disabled)
+        surface.blit(shade, (mini.x + int(x0), mini.y))
+
+    def _blit_strip_speed_changes(self, surface: pygame.Surface,
+                                  mini: pygame.Rect) -> None:
+        """A tick where the practice speed changed.
+
+        The strip is where a run is read back, so the one thing that makes
+        two halves of it incomparable belongs in the picture rather than only
+        in the summary -- the same argument the loop shading was built on.
+        In the streak colour, because it is a caveat about the dots beside it
+        and not another reading of them.
+        """
+        if len(self._tempo_spans) < 2:
+            return
+        t = get_theme()
+        duration = self._timeline.duration_ms
+        for at, _factor in self._tempo_spans[1:]:
+            x = mini.x + int(strip.x_for_ms(at, duration, mini.width))
+            surface.fill(t.feedback_streak,
+                         (max(mini.x, min(x, mini.right - 1)), mini.y,
+                          1, mini.height))
+
+    def _blit_strip_marker(self, surface: pygame.Surface,
+                           mini: pygame.Rect) -> None:
+        """Where the song is -- or, while dragging, where it would land."""
+        t = get_theme()
+        dragging = self._strip_preview_ms is not None
+        ms = self._strip_preview_ms if dragging else self._playback_ms
+        x = mini.x + int(strip.x_for_ms(max(0.0, ms),
+                                        self._timeline.duration_ms,
+                                        mini.width))
+        colour = t.hud_accent if dragging else t.hit_zone
+        surface.fill(colour, (max(mini.x, min(x, mini.right - 2)), mini.y - 2,
+                              2, mini.height + 4))
+        if dragging:
+            # Where it WILL land, said in the unit the clock is read in. A
+            # drag with nothing but a line to go on is a guess.
+            font = _get_font("arial", 12)
+            label = font.render(format_time(ms), True, t.hud_accent)
+            lx = min(max(mini.x, x + 4), mini.right - label.get_width() - 2)
+            surface.blit(label, (lx, mini.y - label.get_height() - 2))
+
+    def _forget_heard_from(self, ms: float) -> None:
+        """Drop the strikes from here on, with the verdicts they made."""
+        self._heard_at = [at for at in self._heard_at if at < ms]
+
+    def _note_tempo_span(self, factor: float) -> None:
+        """Record that from HERE on the song is being played at `factor`.
+
+        A map from song position to speed, LAST WRITER WINS -- the same shape
+        as `forget_from`, and for the same reason: changing the speed after a
+        seek back spends what was recorded beyond that point exactly as it
+        spends the verdicts beyond it. Pressing the key twice at one position
+        therefore leaves one span rather than two, and a drill walking its
+        ladder at a loop start leaves one span however many rungs it climbs.
+        """
+        at = max(0.0, self._playback_ms)
+        kept = [span for span in self._tempo_spans if span[0] < at]
+        if kept and abs(kept[-1][1] - factor) < 1e-9:
+            self._tempo_spans = kept      # already the speed in force here
+            return
+        self._tempo_spans = kept + [(at, factor)]
+
+    def _scored_notes(self) -> list[tuple[float, bool, bool, bool]]:
+        """Every written note as `(ms, reached, hit, close)`.
+
+        Plain values rather than matcher objects, so `played.py` can be
+        tested without a timeline -- and ONE reader, because the part-played
+        score and the per-speed split asking the matcher separately is how
+        two numbers on one screen come to disagree.
+        """
+        if self._matcher is None:
+            return []
+        out = []
+        for note in self._timeline.notes:
+            state = self._matcher.get_note_state(note)
+            out.append((note.timestamp_ms,
+                        state != MatchType.PENDING,
+                        state == MatchType.HIT,
+                        state == MatchType.CLOSE))
+        return out
+
+    def _tempo_sections(self) -> list:
+        """The run split by the practice speed each stretch was played at.
+
+        Empty for a run played at one speed throughout, which is most of
+        them: a single section says nothing the score above it does not.
+        """
+        from pickhero import played as played_module
+        if self._matcher is None or len(self._tempo_spans) < 2:
+            return []
+        starts = [m.start_ms for m in self._timeline.measures]
+        sections = played_module.by_speed(self._scored_notes(),
+                                          self._tempo_spans, starts)
+        return sections if len(sections) > 1 else []
+
+    def _played_part(self):
+        """How the stretch that was actually played went.
+
+        Over BARS the microphone heard a strike in, the ones that went wrong
+        included -- see `pickhero/played.py` for why that, and why not "the
+        bars that scored" and not a span from the first strike to the last.
+        """
+        from pickhero import played as played_module
+        if self._matcher is None or not self._timeline.measures:
+            return played_module.Played()
+        starts = [m.start_ms for m in self._timeline.measures]
+        return played_module.score(self._scored_notes(), self._heard_at,
+                                   starts)
+
+    def _blit_strip_numbers(self, surface: pygame.Surface,
+                            rect: pygame.Rect) -> None:
+        """82 % big, and what it is made of underneath.
+
+        The split is free: `MatchType.CLOSE` has always meant the right note
+        played off the beat, so "right notes" and "timing" fall out of what
+        the matcher already counts. A single percentage cannot answer "was it
+        my fingers or my timing", and those are practised differently.
+        """
+        t = get_theme()
+        stats = self._matcher.get_statistics()
+        overall, timing, right = strip.split_percentages(stats)
+        if overall is None:
+            return
+        big = _get_font("consolas", 26)
+        small = _get_font("arial", 12)
+        drawn = big.render(f"{overall:.0f}%", True,
+                           t.feedback_hit if overall >= 80 else t.hud_text)
+        surface.blit(drawn, (rect.x, rect.y + (rect.height
+                                               - drawn.get_height()) // 2))
+        x = rect.x + drawn.get_width() + 10
+        top = rect.y + (rect.height - 2 * (small.get_height() + 2)) // 2
+        y = top
+        for value, label in ((timing, "Timing"), (right, "Right Notes")):
+            text = ("—" if value is None else f"{value:.0f}%") + "  " + label
+            surface.blit(small.render(text, True, t.hud_text), (x, y))
+            y += small.get_height() + 2
+
+        # And what the part he actually PLAYED came to, beside them rather
+        # than under them: the band is 37 px and a third line does not fit
+        # in it. Said only where it differs from the number on the left --
+        # a song played end to end has nothing here, and a line repeating
+        # one already on screen is the wallpaper the HUD was cut down to
+        # remove. The room is reserved either way, because a column that
+        # appears when the first verdict lands slides the whole miniature
+        # sideways, which this strip has been fixed for once already.
+        part = self._played_part()
+        if part.worth_saying:
+            px = rect.x + strip.STRIP_NUMBERS_W - strip.STRIP_PLAYED_W
+            surface.blit(small.render(f"{part.percent:.0f}%  Played",
+                                      True, t.feedback_streak), (px, top))
+            surface.blit(small.render(part.bars_text(), True, t.hud_text),
+                         (px, top + small.get_height() + 2))
+
+    def _sheet_ms_at(self, pos) -> float | None:
+        """Which moment the player clicked on the sheet, or None if not on it.
+
+        *"Klick auf Griffbrett in hybrid View, um an eine Stelle zu
+        springen."* The sheet is the one view where this is worth having and
+        the one where it is exact: x owes nothing to the clock there, so a
+        pixel is not a time -- `Row.ms_at` reads back the very anchors the
+        layout was built from, which is why a click lands where the playhead
+        would have stood rather than near it.
+        """
+        if self._sheet_hit is None or self._view != "hybrid":
+            return None
+        top, room, pad, pitch, scroll, first, showing, rows = self._sheet_hit
+        x, y = pos
+        if not (top <= y < top + room) or not rows or pitch <= 0:
+            return None
+        index = int((y + scroll - top) // pitch)
+        if not (first <= index < min(len(rows), first + showing)):
+            return None            # the sliver of the row past the clip edge
+        return rows[index].moment_at(x - pad)
+
+    def _handle_strip_mouse(self, event) -> None:
+        """Click and drag the strip to spool.
+
+        The seek is what costs. Every one of them decodes the recording up to
+        that point, and a dragged mouse produces an event a frame -- the same
+        25 a second that made a held arrow key stutter for seconds at a time.
+        So a drag only moves the MARKER, and the song moves once, when the
+        button comes up.
+        """
+        layout = self._last_layout
+        if layout is None:
+            return None
+        mini = self._strip_mini_rect(layout.screen_w, layout.screen_h)
+        duration = self._timeline.duration_ms
+        if event.type == pygame.MOUSEBUTTONDOWN:
+            if event.button == 3 and mini.collidepoint(event.pos):
+                at = strip.ms_for_x(event.pos[0] - mini.x, duration, mini.width)
+                self._strip_loop_from = self._strip_loop_to = at
+                return None
+            if event.button != 1 or not mini.collidepoint(event.pos):
+                return None
+            # A plain click jumps straight away: waiting for the button to
+            # come up would make the one-press case feel like a dead key.
+            self._strip_drag = True
+            self._strip_preview_ms = None
+            self.seek(strip.ms_for_x(event.pos[0] - mini.x, duration,
+                                     mini.width))
+            return None
+        if event.type == pygame.MOUSEMOTION:
+            if self._strip_loop_from is not None:
+                self._strip_loop_to = strip.ms_for_x(
+                    event.pos[0] - mini.x, duration, mini.width)
+            elif self._strip_drag:
+                self._strip_preview_ms = strip.ms_for_x(
+                    event.pos[0] - mini.x, duration, mini.width)
+            return None
+        if event.type == pygame.MOUSEBUTTONUP and event.button == 3:
+            self._take_strip_loop()
+            return None
+        if event.type == pygame.MOUSEBUTTONUP and self._strip_drag:
+            self._strip_drag = False
+            target = self._strip_preview_ms
+            self._strip_preview_ms = None
+            # Only if the mouse really moved. A click seeks on the way down,
+            # and doing it again on the way up would decode the recording
+            # twice for one press.
+            if target is not None and abs(target - self._playback_ms) > 1.0:
+                self.seek(target)
+        return None
 
     def _hud_top_used(self) -> int:
         """How far down the text at the top of the screen reaches.
@@ -4598,6 +6789,34 @@ class PlayingScreen:
             from pickhero.ui.chord_view import card_size
             used = max(used, 6 + card_size(CHORD_CARD_SCALE)[1])
         return used
+
+    def _open_stats(self) -> None:
+        """Put the run comparison up, and stop the clock while it is there.
+
+        The overlay covers the music, so a song left running behind it is a
+        run being scored through a screen nobody can see -- half a minute of
+        red bought by reading a statistic.
+        """
+        if self._playing:
+            self.toggle_play()
+        self._stats.toggle()
+
+    def _blit_stats_button(self, surface: pygame.Surface, font, right: int,
+                           top: int, height: int) -> pygame.Rect:
+        """The way in, where the player asked for it: *"zB rechts oben"*.
+
+        Beside the clock rather than above the column under it, so nothing
+        below moves -- the stacking in that corner is measured off the line
+        above and a new first line would push every one of them down.
+        """
+        t = get_theme()
+        label = font.render("Stats", True, t.hud_accent)
+        rect = pygame.Rect(right - label.get_width() - 14, top,
+                           label.get_width() + 14, height)
+        pygame.draw.rect(surface, t.hud_accent, rect, 1, border_radius=4)
+        surface.blit(label, (rect.x + 7,
+                             rect.y + (rect.height - label.get_height()) // 2))
+        return rect
 
     def _draw_hud(self, surface: pygame.Surface, layout: _Layout) -> None:
         """Everything around the music.
@@ -4652,8 +6871,27 @@ class PlayingScreen:
         # The tempo moved into the footer, where the key that changes it is.
         # A loop, though, silently repeats a section of the song and no other
         # line would mention it -- the fret-filter trap in another costume.
-        loop_info = self._loop_hud_text()
-        if loop_info and self._loop_enabled:
+        # The drill REPLACES that line rather than sitting under it: it is a
+        # loop too, and it says which bars, which speed and how far along --
+        # everything the loop line says and more. Two lines for one state is
+        # the wallpaper this HUD was cut down to remove.
+        if self._drill is not None and not self._drill.finished:
+            loop_info = self._drill.line()
+        else:
+            loop_info = self._loop_hud_text()
+        if not self._loop_enabled:
+            loop_info = ""
+        if self._breath_s > 0.0:
+            # Counted down rather than merely implied. A picture that stands
+            # still is what a frozen app looks like, and this one stands
+            # still on purpose -- at every loop turn, and now after every
+            # pause, where there is no loop line to hang it off. On its own
+            # line in that case: the countdown was drawn INSIDE the drill's
+            # line and behind `_loop_enabled`, so the pause rewind would have
+            # held the picture for a second with nothing on screen saying why.
+            count = f"ready in {self._breath_s:.1f} s"
+            loop_info = f"{loop_info} — {count}" if loop_info else count
+        if loop_info:
             loop_surf = hint_font.render(loop_info, True, t.hud_accent)
             surface.blit(loop_surf, (w // 2 - loop_surf.get_width() // 2, 12))
 
@@ -4665,21 +6903,18 @@ class PlayingScreen:
                      f"{format_time(self._timeline.duration_ms)}")
         time_surf = big_font.render(time_text, True, t.hud_text)
         surface.blit(time_surf, (w - time_surf.get_width() - 12, 12))
+        self._stats_button = self._blit_stats_button(
+            surface, hint_font, w - time_surf.get_width() - 20, 12,
+            time_surf.get_height())
         right_y = 12 + time_surf.get_height() + 2
 
-        # As big as the clock, and for the same reason: it is the other
-        # number worth reading from across the room. The H/C/M breakdown it
-        # used to carry went with the rest of the arithmetic -- the
-        # percentage is the answer, and Y gives the whole report.
-        if self._audio_enabled and self._matcher is not None:
-            stats = self._matcher.get_statistics()
-            if stats["total"] > 0:
-                accuracy = stats["accuracy_percent"]
-                acc_surf = big_font.render(
-                    f"{accuracy:.0f}%", True,
-                    t.feedback_hit if accuracy >= 80 else t.hud_text)
-                surface.blit(acc_surf, (w - acc_surf.get_width() - 12, right_y))
-                right_y += acc_surf.get_height() + 2
+        # The score used to be here, as big as the clock. It is in the strip
+        # along the bottom now, next to the two numbers it is MADE of -- and
+        # a percentage in two places is exactly the wallpaper the player's own
+        # rule was written against: a line earns its place by saying something
+        # that changes and that nothing else on screen says. The strip says it
+        # better, because "82 %" alone cannot answer "was it my fingers or my
+        # timing".
         if self._audio_enabled and self._feedback.streak >= 3:
             # Beside the other number that says how it is going, rather than
             # across the top of the music where nothing else is now. Drawn
@@ -4715,13 +6950,18 @@ class PlayingScreen:
         # Drawn in that order because each stacks on the one below it. The
         # sync panel used to start at a fixed height and grow downward into
         # the keys, which is exactly what the player saw overlapping.
+        self._draw_strip(surface, layout)
         footer_top = self._blit_footer_lines(surface, layout)
         note_y = self._blit_sync_block(surface, layout, hint_font, footer_top)
 
         note = self._status_note_text()
         if note:
-            drawn = hint_font.render(note, True, t.hud_accent)
-            surface.blit(drawn, (w // 2 - drawn.get_width() // 2, note_y))
+            # The keys it names are clickable too. This is the line that
+            # prompted the whole idea: *"Loop set over bars 12-14 - SPACE
+            # plays it - Shift+P drills it"* is three buttons written down.
+            width = hint_font.size(note)[0]
+            clickable.blit(surface, hint_font, note, w // 2 - width // 2,
+                           note_y, t.hud_accent, self._links)
         if self._mp3_dialog_due:
             # Drawn this frame, so the next update may block on the chooser.
             self._mp3_dialog_armed = True
@@ -4745,12 +6985,19 @@ class PlayingScreen:
         label = font.render("Tuning:  ", True, t.hud_text)
         surface.blit(label, (x, y))
         x += label.get_width()
-        for notes, role in segments:
+        for notes, role, shift in segments:
             text = notes + ("*" if role in ("written", "both") else "")
             colour = (t.hud_accent if role in ("played", "both")
                       else t.hud_text)
             drawn = font.render(text + "   ", True, colour)
             surface.blit(drawn, (x, y))
+            # Where this choice landed, so the MOUSE can take it. *"Mach die
+            # Stimmung klickbar mit Maus bitte."* -- and the rects come off
+            # the same walk that drew the words, because a second answer to
+            # "where is this tuning" is a click landing on its neighbour.
+            self._tuning_hits.append(
+                (pygame.Rect(x, y, max(1, drawn.get_width() - 12),
+                             font.get_height()), shift))
             x += drawn.get_width()
         return y + 16
 
@@ -4788,8 +7035,22 @@ class PlayingScreen:
         if len(self._level_samples) < ROOM_SAMPLES:
             return None
         loudest = max(self._level_samples)
-        playing = [db for db in self._level_samples if db > loudest - 30.0]
+        playing = [db for db in self._level_samples
+                   if db > loudest - PLAYING_WINDOW_DB]
         return statistics.median(playing) if playing else None
+
+    def _level_report(self):
+        """What the input did over the WHOLE run, or None with nothing heard.
+
+        `_level_advice` is about the last few seconds and is deliberately
+        silent once the song stops. This is about the run, so it survives the
+        song ending -- which is the gap the player found: the completion
+        screen said nothing about the input while the run log beside it
+        carried the four numbers that explain the score.
+        """
+        from pickhero import level as level_module
+        return level_module.measure(self._level_samples, self.room_db(),
+                                    self._noise_gate_db, self._auto_gate)
 
     def _level_advice(self) -> str:
         """What to do about the input level, or "" when nothing needs doing.
@@ -4816,10 +7077,14 @@ class PlayingScreen:
             return ""
         if peak >= CLIPPING_DB:
             return "Too loud — turn the interface down (it distorts the pitch)"
-        if peak < QUIET_PEAK_DB:
-            # The detector's own limit, not the gate's. Below this the strikes
-            # keep coming and their pitch goes wrong, which reads as bad
-            # playing and is not.
+        # The detector's own limit, not the gate's. Below it the strikes keep
+        # coming and their pitch goes wrong, which reads as bad playing and is
+        # not. Asked of the playing MEDIAN (see `level.too_quiet`), and of the
+        # peak only until enough hops have been heard to have a median -- the
+        # peak is the older, less sensitive reading of the same bound, so the
+        # first seconds of a run are no more trigger-happy than they were.
+        heard = self._playing_median_db()
+        if too_quiet(heard if heard is not None else peak):
             return ("Input too quiet for reliable pitch — turn the interface "
                     "up (notes will come back as the wrong note)")
         # A room louder than any gate may exclude is not a level problem and
@@ -4840,14 +7105,15 @@ class PlayingScreen:
         # ceiling is a loud room, and a loud room with a real instrument in
         # front of the microphone is not this fault.
         #
-        # Measured: the laptop microphone array read -37.3 room against -37.2
-        # playing -- 0.1 dB. The Focusrite reads 20.8 dB. QUIET_MARGIN_DB is
-        # the same 12 dB the gate band already uses for "clear of the room",
-        # and it separates the two by eight decibels either way.
+        # ONE implementation, in `level`, because the completion screen and
+        # the run log ask the same question of the same run -- and because
+        # the 12 dB this borrowed from the gate band then convicted the
+        # player's Focusrite at 10.2 dB separation on a run that scored 88 %.
+        # `ROOM_SEPARATION_DB` carries every case measured.
         room = self.room_db()
         playing = self._playing_median_db()
         if (room is not None and playing is not None
-                and playing - room < QUIET_MARGIN_DB):
+                and hears_the_room(playing, room)):
             return ("Input is hearing the room, not the guitar — wrong "
                     "device? Pick your interface with D in the song list")
         if self._auto_gate:
@@ -4886,6 +7152,15 @@ class PlayingScreen:
             # player is not meant to be playing yet, which makes it the
             # longest clean window a run ever offers.
             self._room_samples.append(db)
+            self._room_seen += 1
+            # Re-searched every half stretch rather than every frame: the
+            # answer cannot change by more than half a stretch of new audio,
+            # and `room_db` is asked once a frame by the advice.
+            if self._room_seen % ROOM_STEP == 0:
+                found = quietest_stretch(self._room_samples)
+                if found is not None and (self._room_quiet_db is None
+                                          or found < self._room_quiet_db):
+                    self._room_quiet_db = found
             return
         self._signal_peak_db = max(db, self._signal_peak_db - LEVEL_DECAY_DB)
         self._signal_floor_db = min(db, self._signal_floor_db + LEVEL_DECAY_DB)
@@ -4898,24 +7173,46 @@ class PlayingScreen:
             self._level_samples.append(db)
 
     def room_db(self) -> float | None:
-        """What the room measures, or None while too little has been heard."""
-        if len(self._room_samples) < ROOM_SAMPLES:
-            return None
-        return statistics.median(self._room_samples)
+        """What the room measures, or None while too little has been heard.
+
+        The quietest stretch of the not-playing audio, never the average of
+        all of it -- see `level.quietest_stretch` for the run that taught the
+        difference.
+
+        The stretches already found are folded into `_room_quiet_db` as they
+        pass, so the answer only ever comes down; the window itself is
+        searched as well, because the newest audio may be quieter than
+        anything a completed step has seen yet.
+        """
+        found = quietest_stretch(self._room_samples)
+        if self._room_quiet_db is None:
+            return found
+        if found is None:
+            return self._room_quiet_db
+        return min(found, self._room_quiet_db)
 
     def _take_gate_by_hand(self) -> None:
-        """Touching X or C switches the automatic off, and says so.
+        """Touching X or C switches the automatic off FOR THIS SONG.
 
-        Otherwise the next song would silently undo the adjustment that was
-        just made by hand, and a setting that will not stay set is worse than
-        one that was never offered. It goes back on from the settings screen.
+        The next song must not silently undo an adjustment just made by hand,
+        and a setting that will not stay set is worse than one that was never
+        offered -- so the automatic stands down while this song is open.
+
+        It used to stand down for ever, writing `auto_gate = False` into the
+        settings file, and that is the fault the player found: one press of a
+        key (on advice the app itself kept repeating, before `gate_band` was
+        fixed) turned the feature off across every song from then on, and the
+        only tell was four characters in brackets in the corner of the HUD.
+        Three weeks later his gate sat 15 dB above where the room puts it and
+        threw away 24 % of the audio. The durable off switch is the settings
+        screen, which is a row that SAYS what it is set to -- which is the
+        whole reason that screen exists.
         """
         if not self._auto_gate:
             return
         self._auto_gate = False
-        self._config.audio.auto_gate = False
-        self._config.save()
-        self._say("Gate von Hand — Automatik aus (O zum Zurueckschalten)")
+        self._say("Gate von Hand — Automatik aus fuer diesen Song "
+                  "(O schaltet sie dauerhaft aus)")
 
     def _auto_gate_from_room(self) -> None:
         """Set the gate from the room, when a song starts.
@@ -4963,7 +7260,15 @@ class PlayingScreen:
 
     def _draw_signal_meter(self, surface: pygame.Surface, font: pygame.font.Font,
                            screen_w: int, y: int) -> None:
-        """Draw a compact horizontal signal level meter with dB label."""
+        """The live input level, and which quantity that is.
+
+        It reads `_signal_db_smooth`, which keeps moving after the song ends
+        -- so on the completion screen it is the ROOM with nobody playing,
+        and it was labelled "Signal". The player read -61 dB there as his
+        playing level, and so did I: his run log says the playing was -28.4
+        dB with a -73.9 dB room, which is healthy. A meter that does not say
+        what it is measuring is a meter that gets read as the wrong thing.
+        """
         t = get_theme()
         db = self._signal_db_smooth
 
@@ -4974,7 +7279,8 @@ class PlayingScreen:
 
         # dB label
         db_display = max(db_min, min(db_max, db))
-        label = f"Signal: {int(db_display)} dB"
+        what = "Signal" if self._playing and self._playback_ms >= 0 else "Room"
+        label = f"{what}: {int(db_display)} dB"
         label_surf = font.render(label, True, t.hud_text)
         label_x = screen_w - label_surf.get_width() - 12
         surface.blit(label_surf, (label_x, y))
@@ -5120,6 +7426,68 @@ class PlayingScreen:
                 f"({stats['hits']}/{stats['total']})"
             )
             say(stat_font.render(accuracy_text, True, t.hud_text), 10)
+
+            # And the same question asked only of the part he PLAYED.
+            # *"Habe nur die 2. Haelfte des Songs gespielt. Ich brauche eine
+            # Bewertung von dem was ich gespielt habe."* On his run that is
+            # 54.6 % against 71.7 %: the song ran from the start while he
+            # waited, so 75 notes crossed the playhead with nobody playing
+            # and `get_statistics` counted every one of them as reached.
+            #
+            # Said only where it differs, and it NAMES the bars: a range
+            # that is not the one you played is something you can see, where
+            # a percentage on its own is not.
+            part = self._played_part()
+            if part.worth_saying:
+                say(stat_font.render(
+                    f"Played part: {part.percent:.1f}%  "
+                    f"({part.hits}/{part.total})",
+                    True, t.feedback_streak), 4)
+                say(hint_font.render(
+                    f"{part.bars_text()} — the other {part.skipped} notes "
+                    f"went past with nothing played",
+                    True, t.hud_text), 10)
+
+            # And what the INPUT did, which until now only the run log
+            # could say. *"Es stand nicht da, dass ich die Gitarre lauter
+            # machen soll."* It did -- while the song was running, in 14 px
+            # type, to somebody holding a guitar; `_level_advice` goes quiet
+            # the moment the song stops, so the one screen where "why was it
+            # 21 %" gets asked was the one screen with no answer on it.
+            #
+            # The numbers are printed whatever the verdict, including "fine":
+            # ruling the input out is worth a line, and a verdict without the
+            # measurement behind it is not checkable. Same arithmetic as the
+            # run log, out of `pickhero/level.py`, so the two cannot grade
+            # one run differently.
+            report = self._level_report()
+            if report is not None:
+                say(hint_font.render(
+                    report.headline(), True,
+                    t.feedback_close if report.is_fault else t.hud_text), 4)
+                say(hint_font.render(report.numbers(), True, t.hud_text), 10)
+
+            # And where the practice speed CHANGED, the stretches are read
+            # apart. *"In der Mitte das Tempo von 90 % auf 100 % geaendert.
+            # Koennen wir das darstellen?"* -- on his run the 90 % half was
+            # also the half where the sound broke up, so one percentage over
+            # both answers neither question. Silent on a run played at one
+            # speed, which is most of them.
+            sections = self._tempo_sections()
+            if sections:
+                say(hint_font.render("Played at more than one speed:",
+                                     True, t.hud_text), 8)
+                for section in sections[:MAX_SPEED_LINES]:
+                    say(hint_font.render(
+                        f"{section.speed_text}: {section.percent:.1f} %  "
+                        f"({section.hits}/{section.total}, "
+                        f"{section.bars_text()})",
+                        True, t.feedback_streak), 4)
+                if len(sections) > MAX_SPEED_LINES:
+                    say(hint_font.render(
+                        f"and {len(sections) - MAX_SPEED_LINES} further "
+                        f"changes — the run log has them all",
+                        True, t.hud_text), 4)
 
             # How many strikes were HEARD at all, next to how many scored.
             # Without it a low percentage says only that something is wrong;
@@ -5533,6 +7901,16 @@ class PlayingScreen:
         60 FPS is a 16.7 ms budget. A median well under it with a fat tail is
         something arriving in bursts; a median over it is the drawing itself,
         and those are fixed in different places.
+
+        **And what was being DRAWN, because the three views are not the same
+        price.** Measured on a dense song at 1920x1080: the board is 6-9 ms
+        and the sheet 12-15, so a bare `frame_ms_median 15.6` can be a sheet
+        working exactly as designed or a board in trouble, and nothing in the
+        log could say which. The window size for the same reason -- these
+        figures are mostly fill and blit, which scale with the pixels. Same
+        rule as the practice speed beside a take and the gate beside the
+        percentage of audio it discarded: a number is only readable next to
+        what it is a number of.
         """
         frames = sorted(self._frame_ms)
         if not frames:
@@ -5544,6 +7922,10 @@ class PlayingScreen:
         fh.write(f"frame_ms_worst\t{frames[-1]:.1f}\n")
         fh.write(f"frames_over_budget_percent\t{100 * late / len(frames):.0f}\n")
         fh.write(f"frames_measured\t{len(frames)}\n")
+        size = self._frame_size
+        fh.write(f"frames_drawing\t{self._view} view, chords "
+                 f"{CHORD_LEVEL_NAMES[self._chord_level]}, "
+                 f"{size[0]}x{size[1]}\n")
 
     def _step_key_ready(self, key: int) -> bool:
         """Whether a stepping key may act now, or is a repeat arriving too fast.
@@ -5604,7 +7986,7 @@ class PlayingScreen:
         """
         out = [f"Song: {self._song_key}"]
         try:
-            out += [t for t, _ in self.tuning_segments()]
+            out += [t for t, _role, _shift in self.tuning_segments()]
             out += [t for t, _ in self.sync_block_lines()]
             out += [t for t, _ in self._left_notes()]
             out += [t for t, _ in self.footer_segments()]
@@ -5666,279 +8048,73 @@ class PlayingScreen:
         self._run_log_note = f"Run written to {path}{where}"
         self._say(self._run_log_note)
 
+
     def _write_run_log(self, fh) -> None:
-        """The body of the run log. Split out so a test can read it back."""
-        matcher = self._matcher
-        stats = matcher.get_statistics()
-        capture = self._audio_capture
-        ac = self._config.audio
-        fh.write("# MySician run log\n")
-        # WHICH BUILD wrote this. Three fixes in a row came back as "does
-        # nothing" while their code was in the tree and under test, and each
-        # was an older EXE -- without this line "is it fixed" and "did it
-        # reach the machine" are the same question with no way to tell them
-        # apart.
-        from pickhero.build_info import build_stamp
-        fh.write(f"build\t{build_stamp()}\n")
-        fh.write(f"song\t{self._song_key}\n")
-        fh.write(f"notes_written\t{len(self._timeline.notes)}\n")
-        # How far the run actually got. D can be pressed at any moment, and a
-        # log stopped a third of the way in has two thirds of its notes still
-        # PENDING -- which reads as a catastrophic score to anybody who
-        # divides hits by notes_written. A number is only readable next to
-        # what it is a number of.
-        pending = sum(1 for note in self._timeline.notes
-                      if matcher.get_note_state(note) is MatchType.PENDING)
-        fh.write(f"notes_reached\t{len(self._timeline.notes) - pending}\n")
-        fh.write(f"notes_not_reached\t{pending}\n")
-        fh.write(f"reached_ms\t{self._playback_ms:.0f}\n")
-        fh.write(f"song_ms\t{self._timeline.duration_ms:.0f}\n")
-        fh.write(f"played_to_the_end\t{bool(self._song_completed)}\n")
-        if self._loop_enabled and self._loop_start_ms is not None:
-            fh.write(f"loop\t{self._loop_start_ms:.0f}-"
-                     f"{'' if self._loop_end_ms is None else f'{self._loop_end_ms:.0f}'}"
-                     f" ms (the same bars were played over and over)\n")
-        fh.write(f"tempo_percent\t{int(self._tempo_factor * 100)}\n")
-        fh.write(f"hit_window_ms\t{self._config.timing_window_ms:.0f}\n")
-        fh.write(f"sync_offset_ms\t{self._config.audio_latency_offset_ms:.0f}\n")
-        fh.write(f"audio_offset_ms\t{matcher.audio_offset_ms:.1f}\n")
-        fh.write(f"late_window_ms\t{matcher.late_window_ms:.0f}\n")
-        fh.write(f"audio_anchor_ms\t{self._audio_anchor_ms:.1f}\n")
-        fh.write(f"audio_anchor_song_ms\t{self._audio_anchor_song_ms:.1f}\n")
-        fh.write(f"sample_rate\t{getattr(capture, '_sample_rate', ac.sample_rate)}\n")
-        describe = getattr(capture, "describe_device", None)
-        fh.write(f"input_device\t{describe() if describe else '(unknown)'}\n")
-        dropped = getattr(capture, "dropped_buffers", 0)
-        busy = getattr(capture, "dropped_while_busy", 0)
-        # Said apart, because they mean opposite things. A dropout while a
-        # background measurement is running costs nothing -- it does not use
-        # the microphone and the player is not meant to be playing -- and the
-        # same number during a run loses notes at random.
-        fh.write(f"dropped_buffers\t{dropped}"
-                 + (f"\t({busy} of them while measuring — those cost nothing)"
-                    if busy else "") + "\n")
-        # The OUTPUT, which this log never mentioned. A run where the sound
-        # went wrong and a run where it did not are otherwise identical here.
-        fh.write(f"output_device\t{output.describe()}\n")
-        # The OTHER thing in this process that makes sound. A hum that
-        # survives Shift+A is not the mixer, and a log naming only the mixer
-        # cannot say that.
-        fh.write(f"midi_output\t{midi_playback.output_name()}\n")
-        # A stutter that clears when the song is PAUSED is a backlog, and
-        # pausing is the one thing that drains these every frame without
-        # doing anything else. If Shift+A does nothing while it stutters,
-        # the main loop is not reading keys either -- which is a stalled
-        # frame, not a bad mixer. These two numbers tell the two apart.
-        fh.write(f"worst_note_backlog\t"
-                 f"{getattr(capture, 'worst_note_backlog', 0)}\n")
-        fh.write(f"worst_window_backlog\t"
-                 f"{getattr(capture, 'worst_window_backlog', 0)}\n")
-        # Whether the engraver is really in this build. It imports perfectly
-        # happily without its 20 MB of data files and then renders an empty
-        # page, and the EXE is the only place that question is settled -- so
-        # the answer travels in the log rather than being assumed.
-        fh.write(f"engraver\t{_engraver_state()}\n")
-        fh.write(f"noise_gate_db\t{ac.noise_gate_db:.0f}"
-                 f"\t{'auto' if self._auto_gate else 'von Hand'}\n")
-        # The input level, in the same units the HUD shows (RMS of one hop).
-        # A weak input does not lose strikes, it corrupts their PITCH -- which
-        # looks exactly like bad playing from the score alone. Measured on the
-        # player's own take: the loudest hop above -38 dB reads 91-96 %, at
-        # -44 dB it is 83 %, at -50 dB 52 %. So these three numbers settle in
-        # one reading what would otherwise be a round trip of guessing.
-        levels = sorted(self._level_samples)
-        if levels:
-            loudest = levels[-1]
-            playing = [db for db in levels if db > loudest - 30.0]
-            median = playing[len(playing) // 2] if playing else loudest
-            under = sum(1 for db in levels if db < ac.noise_gate_db)
-            fh.write(f"level_loudest_db\t{loudest:.1f}\n")
-            fh.write(f"level_median_playing_db\t{median:.1f}\n")
-            fh.write(f"level_under_gate_percent\t{100 * under / len(levels):.0f}\n")
-            # The room is measured while the song is NOT running, never as a
-            # low percentile of the playing: across one session's reference
-            # takes that percentile ran from -35 dB on a dense passage to
-            # -94 dB on a sparse one against a recorded room of -73, so it
-            # reports how busy the playing was. Without it there is no honest
-            # gate to suggest, and none is printed.
-            room = self.room_db()
-            if room is None:
-                fh.write("level_room_db\t(nicht gemessen)\n")
-            else:
-                low, high = gate_band(loudest, room)
-                fh.write(f"level_room_db\t{room:.1f}\n")
-                # A percentage of discarded audio is only readable next to
-                # the value that would not have discarded it -- the same rule
-                # as "up to 40 s" beside a half-finished run.
-                fh.write(f"gate_suggested_db"
-                         f"\t{suggested_gate_db(loudest, room):.0f}"
-                         f"\t(band {low:.0f} to {high:.0f}"
-                         f"{', empty' if low > high else ''})\n")
-                # The verdict, not two numbers eight lines apart. A room that
-                # no permitted gate can clear is the wrong INPUT, and the run
-                # that produced this rule read a room of -37.3 against a
-                # playing median of -37.2 -- the input sounding the same
-                # whether the guitar was played or not.
-                if median - room < QUIET_MARGIN_DB:
-                    fh.write(f"input_hears_the_room\tyes"
-                             f"\t(room {room:.1f} dB vs playing "
-                             f"{median:.1f} dB — check the device)\n")
+        """The body of the run log, which lives in `pickhero/run_log.py`.
+
+        Kept as a method because a run log is written ABOUT a screen, and
+        every caller and test already says so that way. 412 lines of it sat
+        inside this class -- the file every diagnosis depends on, buried in
+        the drawing code.
+        """
+        from pickhero import run_log
+        run_log.write(fh, self)
+
+
+    def _step_help(self) -> None:
+        """H opens the help, walks its pages, and closes after the last one.
+
+        One key rather than two, the way `Shift+T` walks the three views:
+        the page is chosen by LOOKING at it, so what the key has to do is
+        keep going until the right one is up. Opening always starts at page
+        one -- a help page that remembers where you left it answers a
+        question you are no longer asking.
+        """
+        if not self._show_help:
+            self._show_help = True
+            self._help_page = 0
+        elif self._help_page + 1 < self._help_page_count():
+            self._help_page += 1
         else:
-            fh.write("level_loudest_db\t(nothing measured)\n")
-        fh.write(f"confidence_threshold\t{ac.confidence_threshold}\n")
-        fh.write(f"onset_threshold\t{ac.onset_threshold}\n")
-        fh.write(f"calibrated\t{bool(getattr(self._config, 'calibration', None))}\n")
-        fh.write(f"chord_verify\t{getattr(self._config, 'chord_verify', True)}\n")
-        fh.write(f"bend_check\t{getattr(self._config, 'bend_check', True)}\n")
-        fh.write(f"chord_partial_credit\t{self._chord_partial_credit}\n")
-        fh.write(f"max_fret\t{self._config.max_fret}\n")
-        fh.write(f"active_strings\t{self._config.active_strings}\n")
-        fh.write(f"wait_mode\t{self._wait_mode}\n")
-        fh.write(f"hits\t{stats['hits']}\n")
-        fh.write(f"close\t{stats['close']}\n")
-        fh.write(f"misses\t{stats['misses']}\n")
-        # What the score rests on. A six-string chord is credited from one
-        # strike, so hits alone cannot say how much was actually heard.
-        # Where the score comes from, split by how many strings the tab
-        # writes at that instant. A chord is credited from one strike, so a
-        # single number cannot say whether 80 % was played or strummed: on
-        # the run that raised the question, single notes read 20 % and
-        # four-string chords 94 %.
-        from collections import Counter
-        per_onset = Counter(n.timestamp_ms for n in self._timeline.notes)
-        sizes: dict[int, list[int]] = {}
-        for note in self._timeline.notes:
-            state = matcher.get_note_state(note)
-            if state is MatchType.PENDING:
-                continue
-            row = sizes.setdefault(per_onset[note.timestamp_ms], [0, 0])
-            row[1] += 1
-            if state in (MatchType.HIT, MatchType.CLOSE):
-                row[0] += 1
-        for size in sorted(sizes):
-            green, total = sizes[size]
-            fh.write(f"chord_of_{size}\t{green}/{total}"
-                     f"\t{100 * green / total:.0f}%\n")
-        fh.write(f"notes_heard_as_themselves\t{matcher.notes_proved}\n")
-        fh.write(f"notes_credited_to_a_strum\t{matcher.notes_by_strum}\n")
-        fh.write(f"strings_taken_back\t{matcher.chord_strings_corrected}\n")
-        fh.write(f"chord_windows_judged\t{matcher.chord_verifications}\n")
-        fh.write(f"rescued_notes\t{matcher.rescued_notes}\n")
-        # Where the rescues that did NOT happen were lost. Held but never
-        # asked means the audio window never arrived (a strike too close to
-        # the next one); asked but refused means the verifier could not find
-        # the written note in the sound. Those are fixed in different places,
-        # and a single "rescued 12" cannot tell them apart -- reconstructing
-        # it by hand from the strike table is what the last report cost.
-        held, asked = matcher.rescue_held, matcher.rescue_asked
-        fh.write(f"rescue_held\t{held}\n")
-        fh.write(f"rescue_no_window\t{max(0, held - asked)}\n")
-        fh.write(f"rescue_asked\t{asked}\n")
-        fh.write(f"rescue_already_credited\t{matcher.rescue_already_credited}\n")
-        fh.write(f"rescue_refused\t{matcher.rescue_refused}\n")
-        fh.write(f"bends_judged\t{matcher.bends_judged}\n")
-        fh.write(f"bends_short\t{matcher.bends_short}\n")
-        # The recording's own sync, so "it feels out" becomes a number. The
-        # stretch itself keeps time to 2 ms a minute (tools/check_timestretch),
-        # so anything felt here is drift or latency, not the tempo.
-        player = self._mp3_player
-        if player is not None:
-            fh.write(f"mp3_worst_drift_ms\t{player.worst_drift_ms:.0f}\n")
-            fh.write(f"mp3_resyncs\t{player.resyncs}\n")
-            fh.write(f"mp3_worst_seek_ms\t"
-                     f"{getattr(player, 'worst_seek_ms', 0.0):.0f}\n")
-            fh.write(f"mp3_time_scale\t{player.time_scale:.3f}\n")
-        anchors = self._mp3_anchors()
-        sync = self._sync_map()
-        fh.write(f"mp3_sync_points\t{len(anchors)}\t"
-                 + " ".join(f"{at / 1000:.0f}s:{off:+.0f}ms"
-                            for at, off in anchors) + "\n")
-        # One rate per gap between points. Two numbers pulling in OPPOSITE
-        # directions is the whole reason this is a list: no single rate, and
-        # no stretched copy of the recording, can express it.
-        fh.write(f"mp3_sync_sections\t{len(sync.rates())}\t"
-                 + " ".join(f"{(1 / rate - 1) * 100:+.2f}%"
-                            for rate in sync.rates()) + "\n")
-        # How far the picture had to be pulled to stay with the recording,
-        # and how much of that the map was already doing. A large pull with
-        # few points says where the next point belongs.
-        # WHERE the points are, next to how many there are. Beyond the
-        # outermost one the map extrapolates, and a song whose points stop
-        # two thirds of the way through is a song whose last minute is a
-        # guess -- which is exactly what "synced at the start, apart at the
-        # end" looks like from the inside. Measured on the song that
-        # prompted it: 5 of 41 windows readable, all of them before 2:48 of
-        # a 4:03 song, and a fitted drift of 3 % where a real one is about 1.
-        if anchors:
-            covered = 100.0 * (anchors[-1][0] - anchors[0][0]) / max(
-                1.0, self._timeline.duration_ms)
-            fh.write(f"mp3_sync_covers\t{anchors[0][0] / 1000:.0f}"
-                     f"-{anchors[-1][0] / 1000:.0f}s of "
-                     f"{self._timeline.duration_ms / 1000:.0f}s"
-                     f"\t{covered:.0f}%\n")
-        fh.write(f"mp3_worst_pull_ms\t{self._worst_sync_pull_ms:.0f}\n")
-        fh.write(f"mp3_snaps\t{self._mp3_snaps}\n")
-        fh.write(f"mp3_leads\t{'yes' if self._mp3_led else 'no'}\n")
-        fh.write(f"seeks\t{self._seeks}\n")
-        self._frame_line(fh)
-        self._interval_line(fh)
-        # Which pacing this reading came from. Two logs that differ in the
-        # one thing being tested are worth nothing if neither says which was
-        # which -- and this session has already lost a day to exactly that.
-        fh.write(f"vsync\t{self._config.display.vsync_outcome}\n")
-        fh.write("pacing\t"
-                 f"{'steady' if self._config.display.steady_pace else 'system timer'}\n")
-        if self._clock_real_ms > 0:
-            ratio = self._clock_song_ms / self._clock_real_ms
-            fh.write(f"clock_real_s\t{self._clock_real_ms / 1000:.1f}\n")
-            fh.write(f"clock_song_s\t{self._clock_song_ms / 1000:.1f}\n")
-            fh.write(f"clock_ratio\t{ratio:.4f}\n")
-            fh.write(f"clock_lost_ms\t"
-                     f"{self._clock_real_ms - self._clock_song_ms:.0f}\n")
-            fh.write(f"clock_stalls\t{self._clock_stalls}\n")
-        fh.write(f"timing_samples\t{len(matcher.timing_samples)}\n")
-        fh.write(f"timing_ambiguous\t{matcher.timing_ambiguous}\n")
+            self._show_help = False
+            self._help_page = 0
 
-        fh.write("\n# every strike the audio thread produced\n")
-        fh.write("strike_ms\tadjusted_ms\tplayback_ms\tmidi\tconf"
-                 "\tunpitched\tsubharm\toutcome\tnote_ms\tsemitones\n")
-        for t in matcher.strike_trace:
-            fh.write(
-                f"{t.strike_ms:.1f}\t{t.adjusted_ms:.1f}\t{t.playback_ms:.1f}"
-                f"\t{t.midi_note}\t{t.confidence:.2f}\t{int(t.unpitched)}"
-                f"\t{int(t.subharmonic)}\t{t.outcome}"
-                f"\t{'' if t.note_ms is None else f'{t.note_ms:.1f}'}"
-                f"\t{'' if t.semitones is None else t.semitones}\n")
+    def _help_typing(self, event: pygame.event.Event):
+        """Every key while the help page's search box owns them.
 
-        # Every written note and what became of it -- with the BAR it is in,
-        # the fret and what the tab asked for there. Milliseconds locate a
-        # note for a machine and for nobody else: "practise bar 36 to 45" is
-        # something a player can act on and "practise at 78341 ms" is not.
-        # The fret and the technique are here for the same reason -- a run of
-        # bends and a stretch across four frets fail for different causes and
-        # are practised differently -- and because they make the log readable
-        # WITHOUT the tab file beside it, which is what lets a log be handed
-        # to anybody who does not have the song.
-        starts = [m.start_ms for m in self._timeline.measures]
-        written_at: dict[int, int] = {}
-        for note in self._timeline.notes:
-            key = int(round(note.timestamp_ms))
-            written_at[key] = written_at.get(key, 0) + 1
-        fh.write("\n# every written note and how it ended up\n")
-        fh.write("note_ms\tbar\tstring\tfret\tmidi\ttech\tchord\tverdict\n")
-        for note in sorted(self._timeline.notes,
-                           key=lambda n: (n.timestamp_ms, -n.string)):
-            # A tab that parsed without measure info has no bars to name,
-            # and a "0" there would read as one. Same rule as the technique
-            # column: a dash says the answer is missing, a number says it is
-            # this one.
-            bar = (bisect.bisect_right(starts, note.timestamp_ms + 1e-6)
-                   if starts else "-")
-            fh.write(f"{note.timestamp_ms:.1f}\t{bar}\t{note.string}"
-                     f"\t{note.fret}\t{note.midi_note}"
-                     f"\t{_technique_flags(note)}"
-                     f"\t{written_at.get(int(round(note.timestamp_ms)), 1)}"
-                     f"\t{matcher.get_note_state(note).value}\n")
+        ESC and ENTER both shut the box and put the pages back -- two ways
+        out because the player arrives at this screen with ESC under his
+        finger and ENTER is what a text box means by "done". Neither leaves
+        the song: ESC is the way back to the song list everywhere else, and
+        falling through to that while typing would throw the run away.
+        """
+        if event.key in (pygame.K_ESCAPE, pygame.K_RETURN):
+            self._help_find = None
+            return None
+        if event.key == pygame.K_BACKSPACE:
+            # An empty box takes one more backspace to shut, so a key held
+            # down to clear a query does not also close the search.
+            self._help_find = self._help_find[:-1] or ""
+            return None
+        ch = event.unicode
+        if ch and ch.isprintable() and ch not in ("\r", "\n", "\t"):
+            self._help_find += ch
+        return None
+
+    def help_hits(self):
+        """What the search has to show, or [] while nothing is typed."""
+        if not self._help_find:
+            return []
+        return help_search.search(self._help_find, self.help_blocks())
+
+    def _help_page_count(self) -> int:
+        """How many pages the help needs at the window it is drawn in."""
+        h = self._last_layout.screen_h if self._last_layout else 720
+        pages = help_page_layout(
+            [help_block_height(len(items), size)
+             for _, items, size in self.help_blocks()],
+            HELP_TOP_PX, h - HELP_BOTTOM_PAD_PX)
+        return max(1, len(pages))
 
     def help_blocks(self) -> list[tuple[str, list, str]]:
         """The help page as data: (heading, items, text size).
@@ -6009,6 +8185,15 @@ class PlayingScreen:
                 (t.feedback_hit, "Green \u2014 you played the correct note"),
                 (t.feedback_close, "Yellow \u2014 close, off by 1 semitone"),
                 (t.feedback_miss, "Red \u2014 missed, or not played in time"),
+                (unsure(t.feedback_hit),
+                 "Drained \u2014 that verdict rests on nothing about THIS"),
+                (unsure(t.feedback_miss),
+                 "  string. Green: credited because a strum was heard."),
+                (unsure(t.feedback_close),
+                 "  Red: something was struck and could not be read."),
+                "It still counts the same. The colour only says how much",
+                "the app could actually check \u2014 a drained red is not",
+                "evidence that you played it wrong.",
                 ], "body"),
 
             # Every key handle_event answers is here, because the footer is now
@@ -6016,21 +8201,49 @@ class PlayingScreen:
             # bound and written down nowhere is a key nobody finds, and this
             # overlay is the only place left that can carry them all.
                 ("Playing", [
-                ("SPACE: play/pause", "playing" if self._playing else "paused"),
+                ("SPACE: play/pause — restarting gives back up to "
+                 f"{PAUSE_REWIND_ONSETS} strokes, at most a bar, "
+                 "then counts 1 s in",
+                 "playing" if self._playing else "paused"),
                 "HOME: restart     ESC: song list",
                 "LEFT/RIGHT: a beat   Shift: a bar   Ctrl: 30 seconds",
+                "The strip along the bottom is the whole song: click it to",
+                "  jump, drag it to spool. Each dot is a note on its string,",
+                "  and it turns green, yellow or red as you play it.",
+                "RIGHT-drag the strip to mark a passage: it sets the loop and",
+                "  goes there, and waits for SPACE.",
+                "Going back does NOT erase how it went — playing on from a",
+                "  point re-judges from there and keeps what is behind it.",
                 ("PgDn/PgUp: practice speed, kept for this song",
                  f"{meta.tempo} BPM ({int(self._tempo_factor * 100)} %)"),
                 ("A: audio on/off", "on" if self._audio_enabled else "off"),
-                ("W: wait mode (holds for the right note)",
-                 "on" if self._wait_mode else "off"),
-                ("E: skip a long rest (jumps to 3 s before the next note)",
-                 "a rest is here" if self._rest_hud_text() else "nothing to skip"),
-                ("I/O: loop markers     P: loop on/off",
-                 self._loop_hud_text() or "no loop set"),
+                # One entry for the two, because a page that paginates is not
+                # a page that may be filled without measuring -- the third
+                # time in this file, and the suite caught it again.
+                ("W: wait mode (holds for the right note)   "
+                 "Shift+W: record the take",
+                 ("on" if self._wait_mode else "off")
+                 + (" · recording" if self.take_line() else "")),
+                ("E: skip a long rest — lands a bar before the next note, "
+                 "or at the end when nothing is left",
+                 self._skip_label(self._skip_offer()).removeprefix("E: ")
+                 if self._skip_offer() else "nothing to skip"),
+                ("I/O: loop markers   P: loop   Shift+P: drill it",
+                 (self._drill.line() if self._drill is not None
+                  and not self._drill.finished
+                  else self._loop_hud_text() or "no loop set")),
+                "  In a drill Ctrl+PgUp/PgDn steps the speed yourself and "
+                "the clean passes start again; plain PgUp/PgDn ends it.",
                 "L: loop the weakest part",
-                ("TAB: choose track", meta.track_name or "—"),
-                "H: this help",
+                ("TAB: choose track (M combines two)", meta.track_name or "—"),
+                ("Q: the easier reading — drops notes a lower string is "
+                 "already sounding", self._simplify_help()),
+                # On ONE line with H, deliberately. Three added lines put a
+                # block onto a second page at 1080 and the suite said so --
+                # a page that paginates is not a page that may be filled
+                # without measuring, which this project has now paid for
+                # three times.
+                "H: this help      /: search it, by key or by word",
                 ], "small"),
 
                 ("What you see", [
@@ -6039,8 +8252,11 @@ class PlayingScreen:
                 "+/-: note size on the sheet and the page.  On the board",
                 "  it is a trade: + pushes the notes further apart and shows",
                 "  less of the song, - buys look-ahead by moving them in.",
-                ("Shift+C: chord view — grips and a block per chord",
-                 "on" if self._chord_mode else "off"),
+                "CLICK the sheet to go there. It lands on the note you",
+                "  pointed at, and leaves the song playing or paused as",
+                "  it was.",
+                ("Shift+C: the chords", CHORD_LEVEL_NAMES[self._chord_level]),
+                "  grips and blocks, then the blocks alone, then neither",
                 ("V: chord scoring", "one string is enough"
                  if self._chord_partial_credit else "every string"),
                 ("T: theme", self._config.theme),
@@ -6060,16 +8276,17 @@ class PlayingScreen:
                 ("J: per-string chord check",
                  "on" if getattr(self._config, "chord_verify", True) else "off"),
                 ("R / Shift+R: play the same shapes in another tuning",
-                 next((n for n, role in self.tuning_segments()
+                 next((n for n, role, _shift in self.tuning_segments()
                        if role in ("played", "both")), "—")),
                 ], "small"),
 
                 ("Sound and scoring", [
-                ("B: MIDI backing", "—" if self._midi_player is None
-                 else "off" if self._backing_muted else "on"),
-                ("Shift+B: your own part, as a guide",
+                ("B: your own part, as a guide",
                  "—" if self._guide_player is None
                  else "off" if self._guide_muted else "on"),
+                ("Shift+B: the rest of the band", "—"
+                 if self._midi_player is None
+                 else "off" if self._backing_muted else "on"),
                 ("Ctrl+U: paste a Songsterr link, so Ctrl+S can fall back",
                  f"song {self._songsterr_id()}" if self._songsterr_id()
                  else "none pasted"),
@@ -6081,18 +8298,58 @@ class PlayingScreen:
                  + (" (auto)" if self._auto_gate else "")),
                 ("G: hit window — how far off the beat still counts",
                  f"±{int(self._config.timing_window_ms)} ms"),
+                ("Shift+G: tuner, on the tuning this song is played in",
+                 " ".join(tuning_notes(self._timeline.metadata.tuning))),
                 ("K: measure your timing offset     Shift+K: back to 0",
                  f"{int(self._config.audio_latency_offset_ms):+d} ms"),
                 ",/.: nudge that offset by 10 ms",
-                "Shift+A: reopen the audio output, if the sound goes bad",
+                "Shift+A: reset the audio — silences the MIDI synth and",
+                "  reopens the output, if the sound goes bad",
                 "Y: timing report — which timing problem you actually have",
                 "Shift+Y: save the raw measurements as a CSV",
                 "D: save a full run log (what every strike did)",
-                ("Z: vsync", getattr(self._config.display, "vsync_outcome",
-                                     "off")),
-                ("Shift+Z: steady frame pacing",
-                 "on" if getattr(self._config.display, "steady_pace", False)
-                 else "off"),
+                # The two frame-timing keys on ONE line, which is how there
+                # is room for Shift+X below without this page growing a
+                # second one. They are the same subject and both values are
+                # still here; a page that paginates is not a page that may
+                # be filled without measuring, and this one has been filled
+                # past its edge three times.
+                ("Z: vsync   Shift+Z: steady frame pacing",
+                 getattr(self._config.display, "vsync_outcome", "off") + " / "
+                 + ("on" if getattr(self._config.display, "steady_pace",
+                                    False) else "off")),
+                ("Shift+X: which engine stretches the recording",
+                 self._stretch_engine()),
+                ], "small"),
+
+                ("Shift+D: every run of this song", [
+                ("Kept beside the tab, so copying the songs folder carries",
+                 "them"),
+                "Pick two with SPACE or the mouse, ENTER stacks them.",
+                "  +/- zoom into the song, UP/DOWN size the bars and",
+                "  LEFT/RIGHT move along it — bar numbers appear once there",
+                "  is room, and fret numbers once a dot is big enough.",
+                "  RIGHT-drag either one to mark a passage.",
+                "Two rows nobody played: the best each note has ever been,",
+                "  and the mistakes you make in more than half your runs.",
+                "N loops the next place that run went wrong, and waits —",
+                "  press it again for the one after it.",
+                "T is the trend: one column per bar, one row per evening,",
+                "  newest on top. Read a column downwards to see whether a",
+                "  bar is getting better. Right-drag the bars to loop them.",
+                ], "small"),
+
+                ("Shift+N: drilling a passage", [
+                ("The ladder, from the stats overlay (Shift+D, then Shift+N",
+                 (self._drill.line() if self._drill is not None
+                  and not self._drill.finished else "no drill running")),
+                "  on the place you want): 70 %, 80 %, 90 %, 100 %, and two",
+                "  clean passes before each step up.",
+                "A pass with a mistake repeats the step and never drops",
+                "  below it; a pass where nothing was heard is not clean.",
+                "A CLOSE is not a mistake here — the right note off the beat",
+                "  is what the timing percentage answers for.",
+                "PgUp/PgDn or P ends it and puts your own speed back.",
                 ], "small"),
 
                 ("S: lining the recording up", [
@@ -6109,10 +8366,11 @@ class PlayingScreen:
                  SYNC_SOURCE_WORDS[self._sync_source()]),
                 ("Ctrl+S: find the offsets by listening to the recording",
                  self._sync_span_label()),
-                "Shift+S: line it up HERE and add a sync point.",
-                "  Two points give one speed, three give two sections, and a",
-                "  band that played without a click needs the sections.",
-                "  Ctrl+Shift+S clears them all.",
+                ("Shift+S: line it up HERE and correct the map there",
+                 self._corrections_label()),
+                "  The correction holds until the next one, and the measured",
+                "  map carries the rest of the song exactly as it did.",
+                "  Ctrl+Shift+S clears the lot.",
                 "On the song list, O opens the settings screen — everything",
                 "that is set once, with anything away from standard marked.",
                 ], "small"),
@@ -6124,16 +8382,8 @@ class PlayingScreen:
         One reader for three item shapes, so the test that checks every
         bound key is written down cannot disagree with what is drawn.
         """
-        out = []
-        for _, items, _ in self.help_blocks():
-            for item in items:
-                if isinstance(item, str):
-                    out.append(item)
-                elif isinstance(item[0], tuple):
-                    out.append(item[1])                 # colour swatch
-                else:
-                    out.append(f"{item[0]}   {item[1]}")
-        return out
+        return [help_search.item_text(item)
+                for _, items, _ in self.help_blocks() for item in items]
 
     def _sync_span_label(self) -> str:
         """What the automatic pass has measured, in one phrase."""
@@ -6141,6 +8391,83 @@ class PlayingScreen:
         if not points:
             return "not measured"
         return f"{points} points"
+
+    def _draw_help_item(self, surface: pygame.Surface, item, font,
+                        x: int, y: int, value_x: int) -> None:
+        """One help line: a swatch, a label with its value, or prose.
+
+        One implementation, because the pages and the search results draw
+        the same items -- and a second copy is how the two would come to
+        underline different words.
+        """
+        t = get_theme()
+        if isinstance(item, tuple) and isinstance(item[0], tuple):
+            colour, label = item
+            pygame.draw.rect(surface, colour, (x, y + 3, 13, 13),
+                             border_radius=2)
+            surface.blit(font.render(label, True, t.hud_text), (x + 20, y))
+        elif isinstance(item, tuple):
+            label, value = item
+            clickable.blit(surface, font, label, x, y, t.hud_text, self._links)
+            surface.blit(font.render(value, True, t.hud_accent),
+                         (x + value_x, y))
+        else:
+            clickable.blit(surface, font, item, x, y, t.hud_text, self._links)
+
+    def _draw_help_search(self, surface: pygame.Surface, w: int, top: int,
+                          bottom: int, fonts: dict, section_font) -> None:
+        """The search box and what it found, in place of the pages.
+
+        *"Wenn ich eine Taste eingebe, kommen die Befehle dieser Taste. Wenn
+        ich ein Wort eingebe, wie drill, kommen die Befehle dazu."*
+
+        One column rather than three: a result list is read top to bottom,
+        and three columns of unrelated lines is the page it replaces.
+        """
+        t = get_theme()
+        font, step = fonts["small"], HELP_STEP_PX["small"]
+        query = self._help_find or ""
+        hits = self.help_hits()
+
+        box = pygame.Rect(30, top, w - 60, 30)
+        pygame.draw.rect(surface, t.lane_bg_even, box, border_radius=4)
+        pygame.draw.rect(surface, t.hud_accent, box, 1, border_radius=4)
+        surface.blit(fonts["body"].render(f"/ {query}|", True, t.hud_accent),
+                     (box.left + 8, box.top + 5))
+        # What the box has found, beside the box. A count is the difference
+        # between "nothing matches that" and "keep typing", and a search
+        # that says neither looks broken on an unlucky word.
+        said = ("type a key (N, Shift+P, PgDn) or a word (drill, tempo, "
+                "stimmung)" if not query else
+                f"{len(hits)} of {len(self.help_lines())} lines"
+                if hits else "nothing on this page says that")
+        surface.blit(font.render(said, True, t.hud_text),
+                     (box.left + 8, box.bottom + 4))
+
+        y = box.bottom + 4 + step + 6
+        heading, value_x = "", 0
+        for index, hit in enumerate(hits):
+            if y + step > bottom - step:
+                surface.blit(font.render(f"+ {len(hits) - index} more - "
+                                         f"keep typing", True, t.hud_text),
+                             (30, y))
+                return
+            if hit.heading != heading:
+                heading = hit.heading
+                surface.blit(section_font.render(heading, True, t.hud_accent),
+                             (30, y))
+                y += HELP_HEADING_PX
+                # The value column is set per HEADING and over the labels
+                # that HAVE a value, exactly as the pages do it. Measured
+                # over every hit instead, one long line of prose pushed the
+                # settings four hundred pixels off to the right.
+                value_x = max(
+                    (font.size(help_search.item_label(other.item))[0]
+                     for other in hits if other.heading == heading
+                     and isinstance(other.item, tuple)
+                     and isinstance(other.item[0], str)), default=0) + 16
+            self._draw_help_item(surface, hit.item, font, 46, y, value_x)
+            y += step
 
     def _draw_help_overlay(self, surface: pygame.Surface, layout: _Layout) -> None:
         """Explain the track, the note colours, the techniques and the keys.
@@ -6159,30 +8486,41 @@ class PlayingScreen:
         title_font = _get_font("arial", 26)
         section_font = _get_font("arial", 18)
         fonts = {"body": _get_font("arial", 15), "small": _get_font("arial", 13)}
-        steps = {"body": 20, "small": 17}
+        steps = HELP_STEP_PX
         hint_font = fonts["small"]
 
+        top, bottom = HELP_TOP_PX, h - HELP_BOTTOM_PAD_PX
+        col_w = (w - 60) // HELP_COLUMNS
+        columns = [30 + i * (col_w + 15) for i in range(HELP_COLUMNS)]
+
+        blocks = self.help_blocks()
+        pages = help_page_layout(
+            [help_block_height(len(items), size) for _, items, size in blocks],
+            top, bottom)
+        page = max(0, min(self._help_page, len(pages) - 1))
+
         cx = w // 2
-        title_surf = title_font.render("Help", True, t.hud_accent)
+        searching = self._help_find is not None
+        heading = ("Help" if searching or len(pages) < 2
+                   else f"Help  {page + 1}/{len(pages)}")
+        title_surf = title_font.render(heading, True, t.hud_accent)
         surface.blit(title_surf, (cx - title_surf.get_width() // 2, 12))
 
-        top, bottom = 56, h - 30
-        col_w = (w - 60) // 3
-        columns = [30, 30 + col_w + 15, 30 + 2 * (col_w + 15)]
-        col = 0
-        x, y = columns[0], top
+        if searching:
+            self._draw_help_search(surface, w, top, bottom, fonts,
+                                   section_font)
+            hint = "ESC or ENTER closes the search"
+            width = hint_font.size(hint)[0]
+            clickable.blit(surface, hint_font, hint, cx - width // 2, h - 20,
+                           t.hud_accent, self._links, lead=True)
+            return
 
-        for title, items, size in self.help_blocks():
+        for index, col, y in pages[page]:
+            title, items, size = blocks[index]
             font, step = fonts[size], steps[size]
-            # Whole blocks move to the next column, never halves of one: a
-            # heading stranded at the foot of a column with its list carrying
-            # on at the top of the next reads as two unrelated things.
-            needed = 24 + step * len(items) + 8
-            if y + needed > bottom and col + 1 < len(columns):
-                col += 1
-                x, y = columns[col], top
+            x = columns[col]
             surface.blit(section_font.render(title, True, t.hud_accent), (x, y))
-            y += 24
+            y += HELP_HEADING_PX
             # Values in a column of their own, at the width of the widest
             # label in THIS block: a value tacked straight onto the end of
             # each line makes a ragged edge nobody can scan down.
@@ -6191,24 +8529,18 @@ class PlayingScreen:
             value_x = (max(font.size(text)[0] for text in labels) + 16
                        if labels else 0)
             for item in items:
-                if isinstance(item, tuple) and isinstance(item[0], tuple):
-                    colour, label = item
-                    pygame.draw.rect(surface, colour, (x, y + 3, 13, 13),
-                                     border_radius=2)
-                    surface.blit(font.render(label, True, t.hud_text),
-                                 (x + 20, y))
-                elif isinstance(item, tuple):
-                    label, value = item
-                    surface.blit(font.render(label, True, t.hud_text), (x, y))
-                    surface.blit(font.render(value, True, t.hud_accent),
-                                 (x + value_x, y))
-                else:
-                    surface.blit(font.render(item, True, t.hud_text), (x, y))
+                self._draw_help_item(surface, item, font, x, y, value_x)
                 y += step
-            y += 8
 
-        close_surf = hint_font.render("Press H to close", True, t.hud_accent)
-        surface.blit(close_surf, (cx - close_surf.get_width() // 2, h - 20))
+        # Not `lead`: this page is prose as well as keys, and its badge
+        # letters start lines -- `X` is the dead note, `H` the hammer-on,
+        # `P` the pull-off. A lone letter counts here only where the text
+        # around it says it is a key.
+        hint = ("H to close this help" if page + 1 >= len(pages)
+                else f"H for page {page + 2} of {len(pages)}")
+        width = hint_font.size(hint)[0]
+        clickable.blit(surface, hint_font, hint, cx - width // 2, h - 20,
+                       t.hud_accent, self._links, lead=True)
 
     # -- Difficulty filter --
 
@@ -6275,6 +8607,107 @@ class PlayingScreen:
 
     # -- Wait mode --
 
+    def _toggle_take(self) -> None:
+        """Shift+W: record what the detector hears, or finish the take.
+
+        *"Koennen wir ein das Recording in die App einbauen, damit es auf
+        beiden NBs geht?"* -- `tools/record_reference.py --play-along` needs a
+        checkout, and the laptop that most needs to produce a take has only
+        the EXE on it. See `audio/take.py` for why an in-app take is also the
+        BETTER one: it shares the ring buffer's sample counter with every
+        strike, so nothing has to be aligned afterwards.
+
+        On a key, never automatically. 88 kB a second on every song is a few
+        gigabytes over a week, and a take is wanted exactly when it is asked
+        for.
+        """
+        from pickhero.audio.take import TakeRecorder, new_take_dir, takes_dir
+        from pickhero.config import CONFIG_DIR
+
+        capture = self._audio_capture
+        if getattr(capture, "take", None) is not None:
+            self._finish_take()
+            return
+        if capture is None or not capture.is_running():
+            # Nothing is listening, so there is nothing to record. Said
+            # rather than silently doing nothing: a key that answers is a key
+            # somebody can act on.
+            self._say("Take: no input is running — press A or start the song")
+            return
+        song = self._song_key or self._timeline.metadata.title or "take"
+        try:
+            recorder = TakeRecorder(
+                new_take_dir(takes_dir(CONFIG_DIR), song),
+                getattr(capture, "_sample_rate", 44100),
+                song=song,
+                tempo_percent=int(round(self._tempo_factor * 100)),
+                device=(capture.describe_device()
+                        if hasattr(capture, "describe_device") else ""),
+                transpose=self._transpose,
+                tuning=tuning_name(self._timeline.metadata.tuning) or "",
+                start_sample=int(capture.elapsed_ms()
+                                 * getattr(capture, "_sample_rate", 44100)
+                                 / 1000.0),
+                song_ms=self._playback_ms,
+                # The mapping as the MATCHER has it, not as the two clocks
+                # imply it: the matcher's offset already carries the player's
+                # own `K` calibration, and a take placed without that is out
+                # by exactly that much. It moves during a take, which is why
+                # `note_offset` marks it every frame from here on.
+                offset_ms=(self._matcher.audio_offset_ms
+                           if self._matcher is not None else None))
+        except Exception as exc:               # a full disk, a bad path
+            # Named on screen. A recording that silently does not happen is
+            # indistinguishable from a key that does nothing, which is the
+            # fault this project has shipped five times.
+            self._say(f"Take could not be started: {exc}")
+            return
+        capture.start_take(recorder)
+        self._say("Recording this take — Shift+W again to finish")
+
+    def _mark_take_offset(self) -> None:
+        """Tell a running take where the audio-to-song mapping stands now."""
+        capture = self._audio_capture
+        take = getattr(capture, "take", None)
+        if take is None or self._matcher is None:
+            return
+        rate = getattr(capture, "_sample_rate", 44100) or 44100
+        take.note_offset(int(capture.elapsed_ms() * rate / 1000.0),
+                         self._matcher.audio_offset_ms)
+
+    def _finish_take(self) -> None:
+        """Close the running take and say where it landed."""
+        capture = self._audio_capture
+        running = getattr(capture, "take", None)
+        if running is None:
+            return
+        where = running.dir
+        try:
+            take = capture.stop_take()
+        except Exception as exc:
+            self._say(f"Take could not be finished: {exc}")
+            return
+        if not take:
+            return
+        lost = take.get("dropped_blocks", 0)
+        hole = f" — {lost} block(s) LOST, do not score this one" if lost else ""
+        self._say(f"Take written: {take['seconds']:.0f} s to {where}{hole}")
+
+    def take_line(self) -> str:
+        """What the HUD says while a take is running, or nothing.
+
+        A recording nobody can see running is a recording nobody stops, and
+        88 kB a second adds up. It names the key that ends it, for the same
+        reason every other line here does.
+        """
+        # getattr, not an attribute: the HUD is asked for this line by every
+        # frame of every test that stands a stub in for the capture, and a
+        # status line that can raise takes the frame down with it.
+        take = getattr(self._audio_capture, "take", None)
+        if take is None:
+            return ""
+        return f"Recording take: {take.seconds:.0f} s (Shift+W stops)"
+
     def _toggle_wait_mode(self) -> None:
         """Toggle wait mode on/off."""
         self._wait_mode = not self._wait_mode
@@ -6303,14 +8736,65 @@ class PlayingScreen:
         """
         return self._config.audio_latency_offset_ms * self._tempo_factor
 
-    def _late_window_ms(self) -> float:
-        """Grace period for late-arriving strike notes.
+    def _strike_delay_ms(self) -> float:
+        """How long a strike takes to reach the matcher after the sound.
 
-        Base 150 ms covers the onset collector delay; a compensated input
-        latency delays the strike's real-world arrival by the same amount
-        on top, so misses must be marked correspondingly later.
+        **Derived from the things that make it, not fitted.** The base was
+        the literal 150 with a comment saying it "covers the onset collector
+        delay" -- and nothing anywhere printed either number, so whether it
+        did was not a question the app could answer. Measured on a real run
+        it was out: the delay is the collector's own wait plus a block plus a
+        frame, which at 44.1 kHz and a 512 hop is
+
+            (12 + 1) x 512 / 44100 = 151 ms, + one frame = ~168 ms
+
+        against an assumed 150. Close, and close by luck rather than by
+        arithmetic -- at a 48 kHz device or a different hop it moves, and at
+        `COLLECT_FRAMES` it moves with a constant nobody would think to look
+        at from here.
+
+        One frame, because the strike is queued by the capture thread and
+        drained by the next `update()`. The display's budget rather than the
+        measured interval: a window that moved with the frame rate would make
+        two runs of the same song incomparable, which is the one thing a
+        diagnostic must not do.
         """
-        return 150.0 + max(0.0, -self._sync_offset_song_ms())
+        # Imported here, not at the top: pulling audio/ in reaches
+        # sounddevice and aubio, and this module is the one that must come up
+        # on a machine where neither is installed.
+        from pickhero.audio.input import OnsetPitchCollector
+        capture = self._audio_capture
+        rate = float(getattr(capture, "_sample_rate", 0)
+                     or self._config.audio.sample_rate)
+        hop = float(self._config.audio.hop_size)
+        collector = (OnsetPitchCollector.COLLECT_FRAMES + 1) * hop / rate
+        return collector * 1000.0 + FRAME_BUDGET_MS
+
+    def _late_window_ms(self) -> float:
+        """How long a written note is kept alive waiting for its strike.
+
+        Two terms, and they are different KINDS of thing:
+
+        - **the pipeline** (`_strike_delay_ms`), which is how late the
+          evidence physically arrives. Capped at `MAX_PIPELINE_GRACE_MS`,
+          because measured on the player's own take the strike's reach stays
+          at exactly `timing_window` up to a 300 ms late window and grows
+          past it -- at 325 a strike credited a note 183 ms away, at 500 one
+          322 ms away. Under the cap this is pure PATIENCE: it decides
+          whether the note was still PENDING, never how far a strike may
+          look.
+        - **a compensated input latency**, which moves `adjusted_ms` earlier
+          by exactly that much and therefore has to keep the note alive by
+          exactly that much. Not capped: it is arithmetic, and refusing to
+          pay it back would make every strike late on a machine that needs
+          a big offset -- which is the fault, not the guard against it.
+
+        Floored at the 150 ms that shipped, so no device can end up with less
+        grace than the value this was measured safe at.
+        """
+        pipeline = min(MAX_PIPELINE_GRACE_MS,
+                       max(150.0, self._strike_delay_ms()))
+        return pipeline + max(0.0, -self._sync_offset_song_ms())
 
     def _make_chord_verifier(self):
         """Per-string chord verifier, or None when the setting is off."""
@@ -6468,6 +8952,10 @@ class PlayingScreen:
 
     def _toggle_loop(self) -> None:
         """Toggle loop off (keep markers), then clear markers on second press."""
+        if self._drill is not None and not self._drill.finished:
+            # The drill IS the loop. Switching the loop off is the way out of
+            # it that needs no key of its own.
+            self._end_drill("Drill off")
         if self._loop_enabled:
             self._loop_enabled = False
         elif self._loop_start_ms is not None or self._loop_end_ms is not None:
@@ -6620,6 +9108,13 @@ class PlayingScreen:
                 chord_verifier=self._make_chord_verifier(),
                 bend_check=getattr(self._config, "bend_check", True),
             )
+            # Building a matcher walks the whole song (the bend plans and the
+            # pitch ranges), and the counter above was read before that. Same
+            # fault as the seek and the resume, third instance -- so it goes
+            # through the same door: the next frame takes the anchor for real,
+            # with both clocks current. Here it is a starting value, not the
+            # answer.
+            self._reanchor_due = True
             self._feedback.reset()
         except Exception as e:
             print(f"Audio start failed: {e}")
@@ -6652,6 +9147,107 @@ class PlayingScreen:
         if self._audio_capture is not None:
             self._audio_capture.stop()
 
+    def release_input(self) -> str:
+        """Give the input device up, and say what this song is tuned to.
+
+        The tuner opens an `AudioCapture` of its own, and `start()` builds a
+        NEW stream and a new ring every time -- on a capture already running
+        the old stream is never closed and goes on writing into the same
+        ring, so the sample counter advances at twice real time and every
+        strike after that is stamped into the future. That is not a taste
+        decision about whether the song should keep running: two streams on
+        one device is a fault this project has already paid for once, so the
+        song PAUSES and the stream is closed.
+
+        Nothing has to be undone on the way back. The next space bar reaches
+        `_resume_audio`, which opens a fresh stream when there is none --
+        the ordinary resume path, unchanged.
+
+        The letters are the tuning being PLAYED, not the one the tab was
+        written in: a Drop C song transposed up two is played on a guitar in
+        Drop D, and that is the guitar in the player's hands.
+        """
+        if self._playing:
+            self.toggle_play()
+        self._stop_audio()
+        return " ".join(tuning_notes(self._timeline.metadata.tuning))
+
+    def current_run(self) -> runs.Run:
+        """This sitting as the matcher judged it: one character per note.
+
+        Read at the END of the run rather than kept as it goes, because the
+        matcher is the one record and a second copy maintained alongside it
+        would be a second answer to "how did that note go". `timeline.notes`
+        copies the list, so this is asked once and never in a frame.
+        """
+        shown = {id(n) for n in self._timeline.notes}
+        marks = []
+        for note in self._written_timeline.notes:
+            kind = None
+            checked = False
+            # A note the easier reading left out was never in front of the
+            # player, so it gets the character for "never judged" -- which is
+            # exactly what it was. That is what makes a run of the easier
+            # reading comparable with a run of the whole song instead of
+            # voiding the song's entire history: `fits` compares the note
+            # count, and Q used to change it.
+            if self._matcher is not None and id(note) in shown:
+                kind = _RUN_VERDICT.get(self._matcher.get_note_state(note))
+                checked = kind is not None and not self._matcher.unreliable(note)
+            marks.append((kind, checked))
+        return runs.make(runs.encode(marks), self._session_seconds,
+                         int(round(self._tempo_factor * 100)),
+                         self.run_track_id(),
+                         started=self._run_started)
+
+    def unbanked_run(self) -> "runs.Run | None":
+        """This run, unless the history already holds exactly it.
+
+        Two readers, one question. `_write_run` has always refused to store a
+        run identical to the last one it stored; the stats list asked its own
+        question and so showed the run TWICE the moment it was banked at the
+        last bar -- two rows, the same bar, the same percentages, one of them
+        labelled "not saved yet". Reported from a screenshot where the two
+        were indistinguishable, because they were the same run.
+        """
+        run = self.current_run()
+        if run.notes == self._run_stored or not runs.worth_keeping(run):
+            return None
+        return run
+
+    def _write_run(self) -> None:
+        """Bank the run as it stands, if it says anything new.
+
+        Called at the two ends a run really has: reaching the last bar, and
+        leaving the song. **The completed pass is the one worth keeping and
+        the easiest to destroy** -- finishing a song and then going back to
+        drill a passage is the ordinary thing to do, and `forget_from` spends
+        every verdict from the seek onward, so what was left at the door was
+        the drilling rather than the pass. Measured on the player's own
+        files: a run that scored 84 % over 490 notes was stored as 128 notes
+        of the bars he went back to, and `progress.json` held a score the
+        history had no run for.
+
+        A song opened and left without a note being judged writes nothing
+        (`worth_keeping`), and neither does a second call saying exactly what
+        the first one did -- leaving straight after the last bar is one run,
+        not two.
+        """
+        if not self._song_path:
+            return
+        run = self.unbanked_run()
+        if run is None:
+            return
+        try:
+            runs.append(self._song_path, run)
+        except Exception:
+            # A history that cannot be written is a slower day, not a broken
+            # song -- the sidecar's rule, one file along.
+            pass
+        self._run_stored = run.notes
+        # Whatever is played from here is the NEXT run, and it starts now.
+        self._run_started = runs.now_iso()
+
     def close_session(self) -> bool:
         """Write this sitting to the practice diary. Once, whenever it ends.
 
@@ -6663,8 +9259,14 @@ class PlayingScreen:
         if self._session_written or not self._song_key:
             return False
         self._session_written = True
-        stats = (self._matcher.get_statistics()
-                 if (self._matcher is not None and self._song_completed) else None)
+        self._write_run()
+        # The score of the COMPLETED pass, which outlives the completion
+        # screen: `_song_completed` is cleared by a seek off the end and by
+        # looping the weakest section, so asking it here wrote `null` for
+        # evenings that had finished the song minutes earlier.
+        stats = self._finished_stats
+        if stats is None and self._matcher is not None and self._song_completed:
+            stats = self._matcher.get_statistics()
         session = practice_log.Session(
             started=self._session_started,
             song=self._song_key,
@@ -6685,6 +9287,10 @@ class PlayingScreen:
 
     def stop_audio(self) -> None:
         """Public method to stop audio (called on state transitions)."""
+        # The drill moves the practice speed through `set_tempo_factor`,
+        # which STORES it per song -- so a song left in the middle of a
+        # ladder would open at 70 % next time with nothing to say why.
+        self._end_drill()
         # Leaving the song is the end of the run, and until now it wrote
         # nothing: only reaching the last bar did. A four-minute song is
         # almost never played to its end while something is being diagnosed,
@@ -6693,6 +9299,10 @@ class PlayingScreen:
         if (self._matcher is not None and not self._song_completed
                 and not self._run_log_written):
             self._export_run_log()
+        # Before the stream goes: a take is finished where the run is, so
+        # leaving the song never leaves a half-written WAV with no manifest
+        # beside it.
+        self._finish_take()
         self.close_session()
         self._stop_audio()
         self._audio_enabled = False
@@ -6721,6 +9331,7 @@ class PlayingScreen:
             # source never counts as fitting, and the app rebuilds a copy of
             # a song that needed none.
             self._mp3_loaded_build = 1.0
+            self._mp3_loaded_engine = self._stretch_engine()
             self._mp3_note = ""
         else:
             # Named rather than swallowed: a file that has been moved or
@@ -6753,11 +9364,63 @@ class PlayingScreen:
             and self._mp3_pending_seek_ms is None
             and self._playing and self._playback_ms >= 0)
 
+    def _restart_mp3_stall_window(self, heard_ms: float | None) -> None:
+        """Begin measuring the recording's own clock again from here."""
+        self._mp3_stall_heard_ms = heard_ms
+        self._mp3_stall_real_s = 0.0
+
+    def _mp3_advancing(self, heard_ms: float, real_elapsed_s: float) -> bool:
+        """Whether the recording's own position is really moving.
+
+        The one thing `_mp3_leads` never asked, and the whole argument for
+        letting the recording lead rests on it -- see MP3_STALL_WINDOW_MS.
+
+        Innocent until a whole window convicts, and it can acquit again on
+        the next one: this must not turn a recording that hiccupped once into
+        one the picture ignores for the rest of the song.
+        """
+        self._mp3_stall_real_s += max(0.0, real_elapsed_s)
+        if self._mp3_stall_heard_ms is None:
+            self._restart_mp3_stall_window(heard_ms)
+            return not self._mp3_not_advancing
+        advance = heard_ms - self._mp3_stall_heard_ms
+        wanted = self._mp3_stall_real_s * 1000.0 * self._tempo_factor
+        if advance < -1.0 or advance > wanted + MP3_STALL_SLACK_MS:
+            # Something moved the recording. Not a reading of its clock.
+            self._restart_mp3_stall_window(heard_ms)
+            return not self._mp3_not_advancing
+        if self._mp3_stall_real_s * 1000.0 < MP3_STALL_WINDOW_MS:
+            return not self._mp3_not_advancing
+        self._mp3_not_advancing = advance < wanted * MP3_STALL_FRACTION
+        self._restart_mp3_stall_window(heard_ms)
+        return not self._mp3_not_advancing
+
     def _follow_recording(self, real_elapsed_s: float) -> None:
         """Pull the song clock towards where the recording actually is."""
         if not self._mp3_leads():
+            # Nothing is sounding, so there is nothing to measure and the
+            # next reading starts a window of its own. Without this, a pause
+            # or a seek would be charged to the recording as a stall.
+            self._restart_mp3_stall_window(None)
             return
-        wanted = self._sync_map().song_at(self._mp3_player.position_ms())
+        # What the MIXER says, not what this object remembers. `position_ms`
+        # falls back to where the current play() started when the mixer has
+        # nothing to report -- and the instant the recording runs out that is
+        # exactly the state: `get_pos()` is already -1 while `playing` is
+        # still True, because it is cleared in `_update_mp3`, which this
+        # method runs BEFORE. One frame of believing both snapped the song
+        # back to where the recording began. See `Mp3Player.heard_ms`.
+        heard = self._mp3_player.heard_ms()
+        if heard is None:
+            self._restart_mp3_stall_window(None)
+            return
+        if not self._mp3_advancing(heard, real_elapsed_s):
+            # A position that stands still is not a clock, so it may not drag
+            # the picture. The song keeps its own time -- which is what it did
+            # before any of this existed -- and `_update_mp3` still seeks the
+            # recording where it can, so nothing is left unattended.
+            return
+        wanted = self._sync_map().song_at(heard)
         error = wanted - self._playback_ms
         if abs(error) < 1.0:
             return
@@ -6792,7 +9455,10 @@ class PlayingScreen:
         change while the player is placing them, and a map cached behind that
         is the kind of thing that answers yesterday's question.
         """
-        return SyncMap(self._mp3_anchors(), self._mp3_offset())
+        made = getattr(self._config, "mp3_map_is_made", None)
+        return SyncMap(self._mp3_anchors(), self._mp3_offset(),
+                       self._mp3_corrections(),
+                       made=bool(made and made(self._song_key)))
 
     def _mp3_ms(self, playback_ms: float) -> float:
         """Song position as the recording should hear it.
@@ -6804,6 +9470,20 @@ class PlayingScreen:
         """
         return self._sync_map().recording_at(playback_ms)
 
+    def _song_still(self) -> bool:
+        """Is the song NOT advancing -- paused, or holding its breath.
+
+        Two states, one answer, because the recording cannot tell them apart
+        and must not: a breath is the picture standing still on purpose, at a
+        loop turn and after a pause, and `self._playing` is True throughout
+        it. Asked as `_playing` alone, `_update_mp3` unsuspended the recording
+        on the very next frame and it played the whole hold out against a
+        picture that was not moving -- a second after a pause, a second and a
+        half at every loop turn, and then twenty seconds of the pull creeping
+        it back, because 1 s is under `SYNC_SNAP_MS` and never snaps.
+        """
+        return not self._playing or self._breath_s > 0.0
+
     def _mp3_plays(self) -> bool:
         """Whether the recording may sound at all right now.
 
@@ -6812,7 +9492,8 @@ class PlayingScreen:
         this, nudging the offset on a paused song set the recording playing
         against a picture standing still, which is exactly the state the
         offset is meant to be judged in. Pausing has to mean silence for both
-        backings or neither.
+        backings or neither -- and so does a breath, which is the same state
+        with `_playing` still True. See `_song_still`.
 
         And whether the file loaded is the one this practice speed needs. Below
         full speed that is a stretched copy, which takes seconds to build --
@@ -6822,7 +9503,7 @@ class PlayingScreen:
         return (self._mp3_player is not None
                 and self._mp3_player.ready
                 and not self._mp3_muted
-                and self._playing
+                and not self._song_still()
                 and self._mp3_source_fits())
 
     def _seek_mp3(self, target_ms: float) -> None:
@@ -6863,8 +9544,14 @@ class PlayingScreen:
         return False
 
     def _mp3_paused_only(self) -> bool:
-        """True when the song standing still is the ONLY reason for silence."""
-        return (not self._playing
+        """True when the song standing still is the ONLY reason for silence.
+
+        A breath counts, or `_update_mp3` would take the other branch and
+        `pause()` the recording -- which STOPS it, so the next start is a
+        `play(start=)` and a re-decode of the file, at every loop turn. That
+        is the cost `set_suspended` exists to avoid.
+        """
+        return (self._song_still()
                 and self._mp3_player is not None
                 and self._mp3_player.ready
                 and not self._mp3_muted
@@ -6886,35 +9573,52 @@ class PlayingScreen:
         getter = getattr(self._config, "mp3_anchors_for", None)
         return getter(self._song_key) if getter else []
 
-    def _mp3_plan(self) -> tuple[tuple[float, float], ...]:
-        """((fraction through the song, how fast the recording runs), ...).
+    def _mp3_corrections(self) -> list[tuple[float, float]]:
+        """What the player corrected by ear, on top of the measured map."""
+        getter = getattr(self._config, "mp3_corrections_for", None)
+        return getter(self._song_key) if getter else []
 
-        One entry per gap between anchors. Two anchors give one entry, which
-        is the straight line the first version could express; three give two,
-        which is the least that can follow a band. The rate between two
-        anchors is `1 - (offset change) / (time between them)` -- the same
-        arithmetic as before, applied per segment.
+    def _stretch_engine(self) -> str:
+        """The engine that will really build, which is not always the one set.
+
+        One reader, because four things ask: the fit check, the memo in
+        front of the cache, the build itself and the HUD. An engine that is
+        set and not installed falls back here rather than at the build --
+        otherwise the fit check would compare the engine that was asked for
+        against the one that was used and rebuild the same copy for ever.
         """
-        anchors = self._mp3_anchors()
-        length = self._timeline.duration_ms or 1.0
-        plan: list[tuple[float, float]] = []
-        for (s1, o1), (s2, o2) in zip(anchors, anchors[1:]):
-            if s2 - s1 < MIN_SYNC_SPAN_MS:
-                continue
-            rate = 1.0 - (o2 - o1) / (s2 - s1)
-            if not (MIN_MP3_RATE <= rate <= MAX_MP3_RATE):
-                continue
-            plan.append((max(0.0, min(1.0, s1 / length)), rate))
-        return tuple(plan)
+        wanted = getattr(self._config, "stretch_engine",
+                         timestretch.DEFAULT_ENGINE)
+        if timestretch.available(wanted):
+            return timestretch.DEFAULT_ENGINE
+        return wanted
 
-    def _mp3_rate(self) -> float:
-        """The FIRST segment's rate, which is all a single number can say.
+    def _toggle_stretch_engine(self) -> None:
+        """Shift+X: the other engine, and the recording is rebuilt by it.
 
-        For the HUD and the run log only -- "how far off is this recording"
-        wants one number. NOTHING is built from it any more: see below.
+        A true A/B needs no wait after the first time: the two copies are
+        separate cache entries (`timestretch.cache_name` hashes the engine),
+        so once each has been built the key swaps them instantly on a looped
+        bar -- which is the only way to hear the difference in the context
+        the engine is actually used in.
         """
-        plan = self._mp3_plan()
-        return plan[0][1] if plan else 1.0
+        here = getattr(self._config, "stretch_engine",
+                       timestretch.DEFAULT_ENGINE)
+        order = list(timestretch.ENGINES)
+        if here not in order:
+            here = timestretch.DEFAULT_ENGINE
+        other = order[(order.index(here) + 1) % len(order)]
+        why = timestretch.available(other)
+        if why:
+            # Not a switch and not silence: the engine is a wheel that may
+            # simply not be there, and the sentence says which.
+            self._say(f"Stretch: {other} — {why}")
+            return
+        self._config.stretch_engine = other
+        self._config.save()
+        self._say(f"Stretch engine: {other}"
+                  + ("" if self._mp3_player is None or self._mp3_muted
+                     else " — rebuilding the recording"))
 
     def _mp3_build_tempo(self) -> float:
         """What `timestretch.build` has to be asked for.
@@ -6942,6 +9646,8 @@ class PlayingScreen:
         if abs(self._mp3_player.time_scale - self._mp3_scale()) >= 1e-6:
             return False
         if self._mp3_loaded_source_transpose != self._transpose:
+            return False
+        if self._mp3_loaded_engine != self._stretch_engine():
             return False
         if self._mp3_loaded_build is None:
             # A source this screen did not load itself. All that is known is
@@ -6982,12 +9688,14 @@ class PlayingScreen:
             self._mp3_player.set_source(self._mp3_path(), self._mp3_scale())
             self._mp3_loaded_build = wanted
             self._mp3_loaded_source_transpose = self._transpose
+            self._mp3_loaded_engine = self._stretch_engine()
             return
         if self._mp3_stretch_matches(self._mp3_stretch_done, wanted):
             self._mp3_player.set_source(self._mp3_stretch_done[2],
                                         self._mp3_scale())
             self._mp3_loaded_build = wanted
             self._mp3_loaded_source_transpose = self._transpose
+            self._mp3_loaded_engine = self._stretch_engine()
             return
         if self._mp3_stretch_matches(self._mp3_stretch_failed, wanted):
             return                             # already said so on screen
@@ -6996,7 +9704,7 @@ class PlayingScreen:
         self._start_mp3_stretch(wanted)
 
     def _mp3_stretch_matches(self, entry, tempo: float) -> bool:
-        """Whether a build belongs to this recording, this speed AND this tuning.
+        """Whether a build belongs to this recording, speed, tuning AND engine.
 
         The tuning is the third of the three and was missing: a copy built at
         +2 was handed straight back for the written tuning, and the other way
@@ -7006,7 +9714,10 @@ class PlayingScreen:
         """
         if not entry or entry[0] != tempo or entry[1] != self._mp3_path():
             return False
-        return (entry[3] if len(entry) > 3 else 0) == self._transpose
+        if (entry[3] if len(entry) > 3 else 0) != self._transpose:
+            return False
+        return (entry[4] if len(entry) > 4
+                else timestretch.DEFAULT_ENGINE) == self._stretch_engine()
 
     def _start_mp3_stretch(self, tempo: float) -> None:
         """Build the stretched copy off the game loop."""
@@ -7015,6 +9726,8 @@ class PlayingScreen:
             return
         self._mp3_stretch_wanted = tempo
         self._mp3_stretch_progress = 0.0
+        self._mp3_stretch_since = time.perf_counter()
+        engine = self._stretch_engine()
         # The recording moves with the player: a tab in Drop C played on a
         # Drop D guitar sounds a tone higher, so the backing has to. Pitch
         # shifting preserves the LENGTH exactly, so every sync point, the
@@ -7034,9 +9747,10 @@ class PlayingScreen:
         def work() -> None:
             try:
                 built = timestretch.build(Path(path), tempo, cache_dir,
-                                          report, semitones=semitones)
+                                          report, semitones=semitones,
+                                          engine=engine)
                 self._mp3_stretch_done = (tempo, path, str(built),
-                                          semitones)
+                                          semitones, engine)
             except timestretch.Cancelled:
                 pass                          # the speed moved on; not a fault
             except Exception as exc:
@@ -7046,7 +9760,7 @@ class PlayingScreen:
                 self._mp3_stretch_failed = (
                     tempo, path,
                     f"cannot be slowed down ({type(exc).__name__}) — "
-                    f"convert it to OGG or WAV", semitones)
+                    f"convert it to OGG or WAV", semitones, engine)
             finally:
                 self._mp3_stretch_wanted = None
 
@@ -7264,7 +9978,6 @@ class PlayingScreen:
             return
         if self._sync_source() == "hand":
             return
-        self._default_to_the_bar_map()
         self._start_auto_sync()
 
     def _adopt_songsterr_id(self) -> int:
@@ -7304,51 +10017,6 @@ class PlayingScreen:
             return False
         from pickhero.tabs import songsterr
         return songsterr.load_cache(self._song_path) is not None
-
-    def _default_to_the_bar_map(self) -> str:
-        """A song with nothing stored starts on Songsterr. Returns the source.
-
-        *"Ich hätte gerne standardmäßig Songsterr map nehmen, wenn noch
-        nichts hinterlegt ist. Wenn schon was da ist, dann lassen wir es
-        so."*
-
-        **This reverses advice I gave a week ago, and the reason is that the
-        ground moved rather than that he asked twice.** Measured on his own
-        Thunder recording the listening is 8-16 ms and the bar map is 80-92,
-        so `auto` -- listen first, fall back -- produced the better answer
-        and was the right default. Then the measurement started running BY
-        ITSELF when a song opens, and that changed what the comparison is
-        between:
-
-        - the bar map is a **file read**: it was cached beside the tab at
-          download time, so it costs nothing and cannot fail
-        - the listening is **seconds of FFT on a worker thread**, at the
-          exact moment the player is reaching for the space bar, and on his
-          songs it has failed outright more than once -- What's Up reads
-          +9.9, -34.4, -6.2 and +21.1 s and means none of it
-
-        A default is what happens to somebody who has not decided. Making
-        that the slow answer that sometimes reads nothing, rather than the
-        instant one that is 80 ms out and correctable with seven presses of
-        Shift+M, is the wrong way round.
-
-        It is STORED, not just used for this run, so the panel names it and
-        `Alt+S` can move it -- a default nobody can see is a decision the
-        app made in secret. Only when there is a map to reach for: setting
-        this on a song with no Songsterr id would leave `Ctrl+S` refusing
-        with "no link is stored", which is worse than listening.
-        """
-        if self._sync_source() != "auto" or not self._bar_map_available():
-            return self._sync_source()
-        setter = getattr(self._config, "set_sync_source_for", None)
-        if setter is None:
-            return "auto"
-        setter(self._song_key, "songsterr")
-        try:
-            self._config.save()
-        except OSError:
-            pass                    # it still applies to this run
-        return "songsterr"
 
     def _clear_mp3_note(self) -> None:
         """Drop a status message once it has been overtaken by events.
@@ -7398,6 +10066,17 @@ class PlayingScreen:
                 self._mp3_player.seek(self._mp3_ms(self._playback_ms))
         for player in self._midi_all():
             player.seek(self._backing_ms(self._playback_ms))
+        # The rate the DEVICE runs at, where it is not the one we
+        # play at. This key exists to make the sound sane again and
+        # it cannot: no reopen reaches a conversion the OS is doing
+        # on the other side of the stream, so the one useful thing
+        # it can do is name it. Said FIRST, because it outranks
+        # everything else on this line -- a device at another rate
+        # makes the buffer and the format beside it unreadable.
+        advice = output.rate_advice()
+        if advice:
+            self._say(advice)
+            return
         self._say(f"Audio output reopened — {output.describe()}"
                   + ("; MIDI synth silenced" if had_midi
                      else "; no MIDI output to silence"))
@@ -7466,14 +10145,47 @@ class PlayingScreen:
             self._say("This song is set to use Songsterr, but no bar map is "
                       "here — copy a link and press Ctrl+U")
             return
+        if source == "downbeats":
+            # Said BEFORE the thread starts, because neither of these is a
+            # measurement failing: one is a package that is not installed
+            # and the other is a download nobody was told about, which is
+            # indistinguishable from a hang.
+            from pickhero.audio import downbeats
+            missing = downbeats.available()
+            if missing:
+                self._say(f"Cannot track the bar lines — {missing}")
+                return
+            if not downbeats.weights_cached():
+                self._say("Fetching 3.2 MB of beat-tracking weights, once "
+                          "for this machine…")
 
-        def report(fraction: float, what: str) -> bool:
-            self._auto_sync_progress = (fraction, what)
+        def report(fraction: float, what: str,
+                   left: float | None = 0.0) -> bool:
+            # The wall clock goes with it so the LINE can tick between
+            # reports: the tracker's last stage says nothing for twenty-odd
+            # seconds, and `left` is 0 for every source that has no forecast
+            # at all. None is taken as 0 as well -- it reached here once and
+            # took the app down, and a progress report is never worth a
+            # crash whatever a producer hands it.
+            self._auto_sync_progress = (fraction, what, left or 0.0,
+                                        time.perf_counter())
             return self._auto_sync_thread is not None
 
         def work() -> None:
             from pickhero.audio import autosync
             try:
+                if source == "downbeats":
+                    # Chosen by the player, so it is the only thing tried.
+                    # It is the FINEST measurement here -- 12.5 ms against
+                    # Songsterr's own bar map, where the listening reads 42
+                    # and the DTW path 91 -- and the slowest by a factor of
+                    # fifty, which is why it is never reached by `auto`.
+                    from pickhero.audio import barsync
+                    found = barsync.measure(
+                        self._whole_song_timeline(), path,
+                        tab_path=self._song_path or None, progress=report)
+                    self._auto_sync_result = ("ok", found["points"], found)
+                    return
                 if source == "songsterr":
                     # Asked for by name (Alt+S). The listening is finer where
                     # it works -- 8 to 16 ms against 80 to 92 on the player's
@@ -7486,16 +10198,43 @@ class PlayingScreen:
                     found = self._ask_songsterr(song_id, path, report, None)
                     self._auto_sync_result = ("ok", found["points"], found)
                     return
+                if source == "auto" and self._bar_map_available():
+                    # The MAP first, and the order was the other way round
+                    # for a week. The listening is finer where it works --
+                    # 8 to 16 ms against 80 to 92 on his Thunder recording
+                    # -- but this runs by itself when a song opens, so the
+                    # comparison is no longer "which is more accurate": the
+                    # map is a file read beside the tab that cannot fail,
+                    # and the listening is seconds of FFT that sometimes
+                    # reads nothing at all.
+                    #
+                    # And it FALLS BACK, which the old default could not.
+                    # Measured on two of his songs, one failure each:
+                    # Parkway Drive's listening keeps 12 of 42 windows and
+                    # stores nothing, Eva Under Fire's bar map agrees with
+                    # 2 of 24. Neither measurement is right on its own, and
+                    # a song nobody has decided about should get whichever
+                    # one works. An explicit `listen` or `songsterr` is
+                    # still obeyed alone -- falling back THERE would be the
+                    # app deciding again, which is the thing he reported.
+                    mapped = self._ask_songsterr(song_id, path, report, None)
+                    if _sync_fits(mapped):
+                        self._auto_sync_result = ("ok", mapped["points"],
+                                                  mapped)
+                        return
+                    heard = autosync.find(tab, path, report)
+                    if _sync_fits(heard):
+                        self._auto_sync_result = ("ok", heard["points"], heard)
+                        return
+                    # Neither fits. The MAP's answer is reported, because it
+                    # carries the break lines and the video that settles
+                    # them -- and it says the listening was tried too, or a
+                    # player reads "the bar map does not fit" and presses
+                    # Alt+S for the thing that has already failed.
+                    mapped["listening"] = heard
+                    self._auto_sync_result = ("ok", mapped["points"], mapped)
+                    return
                 found = autosync.find(tab, path, report)
-                if source == "auto" and not found["readable"] and song_id:
-                    # The listening produced nothing. A made per-bar map does
-                    # not care that a song repeats itself, which is the one
-                    # thing that defeats a windowed search -- so it is the
-                    # fallback, not the first answer. Measured on Thunder,
-                    # on readings neither was fitted to: the listening is 8
-                    # to 16 ms where it works and this is 80 to 92, so it is
-                    # asked second and only when the first has nothing.
-                    found = self._ask_songsterr(song_id, path, report, found)
                 self._auto_sync_result = ("ok", found["points"], found)
             except Exception as exc:
                 # Named rather than swallowed: "the file cannot be decoded"
@@ -7503,8 +10242,13 @@ class PlayingScreen:
                 self._auto_sync_result = (
                     "error", f"{type(exc).__name__}: {exc}", None)
 
-        self._auto_sync_progress = (0.0, "reading the recording")
-        self._sync_lines = ["SYNC   listening to the recording…"]
+        self._auto_sync_progress = (0.0, "reading the recording", 0.0,
+                                    time.perf_counter())
+        first = ("the recording's bar lines" if source == "downbeats"
+                 else "the bar map" if source == "songsterr"
+                 or (source == "auto" and self._bar_map_available())
+                 else "the recording")
+        self._sync_lines = [f"SYNC   reading {first}…"]
         # Seconds of FFT on a worker thread is enough to starve the audio
         # callback on a laptop, and the player reports dropouts here. Marking
         # the capture does not prevent them -- only the machine can do that --
@@ -7528,7 +10272,12 @@ class PlayingScreen:
                                 f"{result[1]}"]
             return
         _, points, report = result
+        # Kept for the run log: a tab in the wrong key is exactly the kind of
+        # finding that has cost this project a session by hand three times,
+        # and the log is what gets sent.
+        self._key_gaps = list(report.get("key_gaps") or [])
         self._sync_lines = self._auto_sync_report_lines(points, report)
+        self._say_break(report)
         if not report["readable"] or len(points) < 2:
             return
         # Written beside the tab as soon as they exist. These are minutes of
@@ -7538,31 +10287,135 @@ class PlayingScreen:
         setter = getattr(self._config, "set_mp3_anchors_for", None)
         if setter is None:
             return
-        setter(self._song_key, points)
+        # WHICH measurement these came from travels with them: a step in a
+        # per-bar map is music and may bend the map as far as it has to, a
+        # step in a searched one is a window that matched the wrong chorus.
+        # A per-bar map, whichever of the two produced it: one point per
+        # bar, written down or tracked rather than searched for, so a step in
+        # it is the recording really holding a bar longer and the map may
+        # bend as far as it has to. A searched point's step is a window that
+        # matched the wrong chorus, which is what the tight clamp is for.
+        from_what = str(report.get("source") or "")
+        setter(self._song_key, points,
+               **({"made": True} if from_what in ("songsterr", "downbeats")
+                  else {}),
+               **({"source": from_what} if from_what else {}))
         rate_setter = getattr(self._config, "set_mp3_rate_for", None)
         if rate_setter is not None:
             rate_setter(self._song_key, 1.0)
+        # The nudge goes with them, and this was the whole of a song that
+        # would not sync however it was measured. `base_offset_ms` is a
+        # correction sitting ON TOP of the points, and these points were
+        # measured against the recording itself without reference to it --
+        # so a -3000 ms set by hand while the song had no map at all was
+        # added to every one of them, putting the recording exactly three
+        # seconds out from the first bar to the last. `Shift+S` has spent
+        # it since the day it was written, and says why in as many words;
+        # this path never did, which is one rule applied in one of the two
+        # places it belongs.
+        #
+        # SAID rather than done quietly: a nudge dialled in to correct a
+        # bias in the OLD map is real work, and the new measurement may or
+        # may not carry the same bias. Dropping it is right -- carrying it
+        # over assumes an answer nobody has -- but the player has to know
+        # it went, or the first thing he does is wonder where it went.
+        spent = self._mp3_offset()
+        if spent:
+            self._set_mp3_offset(0.0)
+            self._sync_lines.append(
+                f"SYNC   your {_offset_text(spent)} nudge was dropped — "
+                f"the points measure the offset themselves")
         self._config.save()
         described = list(self._sync_lines)
         self._describe_sync()
         self._sync_lines = described + self._sync_lines
 
+    def _say_break(self, report) -> None:
+        """Put the headline on the HUD, not only in a panel nobody opened.
+
+        `_sync_lines` is drawn by `S` and by nothing else, so a player who
+        never presses it is never told his recording is missing eight bars
+        -- which is the one finding here that means "go and get another
+        file". The fifth time in this project that a feature could not be
+        seen working; the note is news, the panel is the state behind it.
+
+        Deliberately not the whole of it: one line that says WHAT and names
+        the key that has the link.
+        """
+        from pickhero.audio import autosync
+        # The key gap FIRST, because it is the more specific finding and the
+        # more actionable one: a break says "this may be a different edit,
+        # or your riff repeats", where this says which bars to transpose and
+        # by how much. It is also the rarer -- one song of eight here.
+        gaps = report.get("key_gaps") or []
+        if gaps:
+            self._say(self._key_gap_sentence(gaps[0]).split(" — ")[0]
+                      + " — S says more")
+            return
+        breaks = report.get("breaks") or []
+        real = [b for b in breaks if b.real]
+        if real:
+            worst = max(real, key=lambda b: abs(b.jump_s))
+            side = "the tab has" if worst.jump_s < 0 else "the recording has"
+            self._say(f"{format_time(worst.at_s * 1000)}: {side} "
+                      f"{worst.bars:.1f} bars the other has not — S says "
+                      f"which recording fits")
+            return
+        # The commoner case, and the one the player actually met: a vamp with
+        # no landmarks, ten seconds of offset across it, and a map drawing a
+        # line through the middle. "It syncs at the start and not at the end"
+        # is what that feels like from the inside.
+        vague = [b for b in breaks if not b.localised and b.bars is not None
+                 and b.bars >= autosync.MIN_BREAK_BARS]
+        if not vague:
+            return
+        worst = max(vague, key=lambda b: abs(b.jump_s))
+        self._say(f"{format_time(worst.before_s * 1000)}–"
+                  f"{format_time(worst.at_s * 1000)} could not be read and "
+                  f"the offset moves {abs(worst.jump_s):.1f} s across it — "
+                  f"S says what to do")
+
     def _silent_tail(self) -> tuple[float, int] | None:
         """(last note, empty bars after it), when a tab ends in silence.
 
         A Guitar Pro export is regularly padded out to the end of the sheet:
-        What's Up is 80 bars of which the last ten carry nothing, so the
-        clock reads 4:55 for four minutes and thirteen seconds of music. The
-        player compared that against YouTube three times and concluded he had
-        the wrong file.
+        the old What's Up tab is 80 bars of which the last ten carry nothing,
+        so the clock reads 4:55 for four minutes and eighteen seconds of
+        music. The player compared that against YouTube three times and
+        concluded he had the wrong file.
+
+        Over the whole FILE and not the track being played, because a guitar
+        that sits out the outro is not a tab that ends in silence -- the band
+        plays on. Measured on his own songs: read from the played track,
+        "Love Walked In" reports 9 empty bars and 28 seconds of silence at
+        the end where the FILE has none at all, so the one line that exists
+        to end the "my clock does not match YouTube" confusion was delivering
+        it instead. Nothing in the folder has a file-level tail any more; the
+        old What's Up pair had ten bars of one, which is what it is for.
+
+        Read ONCE per song: every track of the file is parsed for it, and
+        this is asked from a panel redrawn every frame while it is open.
         """
-        notes = self._timeline.notes
-        bars = self._timeline.measures
+        if self._silent_tail_read == "unread":
+            self._silent_tail_read = None
+            try:
+                self._silent_tail_read = self._measure_silent_tail()
+            except Exception:
+                # A line about the clock is never worth the panel not coming
+                # up. The same rule `scan_files` and `describe_tab` follow.
+                self._silent_tail_read = None
+        return self._silent_tail_read
+
+    def _measure_silent_tail(self) -> tuple[float, int] | None:
+        """`_silent_tail` without the memo, so the memo is the only cache."""
+        song = self._whole_song_timeline()
+        notes = song.notes
+        bars = song.measures
         if not notes or len(bars) < 2:
             return None
         last = max(n.timestamp_ms + n.duration_ms for n in notes)
         empty = sum(1 for bar in bars if bar.start_ms >= last)
-        if empty < 1 or self._timeline.duration_ms - last < SILENT_TAIL_MS:
+        if empty < 1 or song.duration_ms - last < SILENT_TAIL_MS:
             return None
         return last, empty
 
@@ -7704,9 +10557,15 @@ class PlayingScreen:
         nobody wants. The same tkinter the file chooser already uses.
         """
         from pickhero.tabs import songsterr
-        song_id = songsterr.song_id_of(self._clipboard_text())
+        from pickhero.ui import clipboard
+        text = self._clipboard_text()
+        song_id = songsterr.song_id_of(text)
         if not song_id:
-            self._say("Copy a Songsterr link first, then press Ctrl+U")
+            # "Copy a link first" is the right advice for an empty clipboard
+            # and an accusation when the clipboard itself is the fault.
+            why = clipboard.last_error
+            self._say(f"Clipboard: {why}" if why and not text
+                      else "Copy a Songsterr link first, then press Ctrl+U")
             return
         setter = getattr(self._config, "set_songsterr_for", None)
         if setter is None:
@@ -7715,6 +10574,103 @@ class PlayingScreen:
         self._config.save()
         self._say(f"Songsterr {song_id} — Ctrl+S will use its bar map if the "
                   f"listening cannot read this song")
+
+    def _tracked_tempo_gap(self):
+        """What the RECORDING's own bar lines say the tempo should be.
+
+        Read off the tracked cache beside the tab, so it costs a file read
+        and is there for every sync source once the tracker has run for this
+        song at all -- it does not have to be the source in force. The
+        tracker is the only measurement here that needs no labelling, which
+        is why this can answer a song built from one repeating figure where
+        the listening reads nothing.
+        """
+        path = self._mp3_path()
+        if not path or not self._song_path:
+            return None
+        try:
+            from pickhero.audio import downbeats
+            tracked = downbeats.read_cache(
+                downbeats.cache_path(self._song_path), Path(path))
+            if tracked is None:
+                return None
+            return downbeats.tempo_gap(self._whole_song_timeline(), tracked)
+        except Exception:
+            # A tempo line is never worth a sync report that does not come
+            # up. The same rule `scan_files` and `describe_tab` follow.
+            return None
+
+    def _tempo_gap_sentence(self, report, bars_match: bool) -> str:
+        """What the written tempo would have to be, or "" where that cannot
+        be said.
+
+        ONE reader of that fact, because it is said in three places now --
+        the tab that is a different transcription, the listening that
+        worked, and the bar map. Three copies of one sentence is how one of
+        them comes to name a different number.
+
+        It used to be said only behind `wrong_length`, which is 10 % and
+        means "go and get another file". Nothing answered the band between a
+        percent and a tenth: measured on Parkway Drive, a tab written at
+        140 BPM against a recording that wants 134.6 is 4 % apart, the map
+        is stored and extrapolates 6.6 s past its coverage, and the one
+        number the player could act on was computed and never printed.
+
+        `bars_match` is Songsterr having timed the same number of bars this
+        tab has, which rules the structural cause OUT: nothing is missing,
+        so the whole difference is the tempo. Without it both causes are
+        named, because the LENGTH cannot tell them apart -- What's Up looked
+        like 16 % of tempo and is mostly eleven bars with no note in them.
+
+        Where the recording's own bar lines have been tracked, THAT answers
+        instead, and it answers both halves: one bar against one bar is the
+        tempo and nothing else, so there is no either/or left to name.
+        """
+        from pickhero.audio import autosync
+        # The tracked bar lines FIRST where they exist, because they are a
+        # direct measurement of the thing being asked about where the length
+        # ratio below is a subtraction of two numbers that are mostly
+        # something else. Measured over the six songs here, the two disagree
+        # by 0.3 to 12.9 points -- and the 12.9 is What's Up, whose ELEVEN
+        # empty bars make the ratio read 16 % where the tempo is 3.4 % out.
+        # It also removes the either/or outright: one bar against one bar
+        # cannot be a section the recording has not got.
+        #
+        # And it wins BOTH ways: where it says the tempo is right, nothing
+        # is said at all. Kid Rock's tracked bars read -0.79 % while its
+        # length ratio reads -2.9 %, which is over the floor -- so without
+        # this the app would name a tempo for a tab whose tempo had just
+        # been measured correct. A direct measurement saying yes outranks a
+        # subtraction saying maybe.
+        tracked = self._tracked_tempo_gap()
+        if tracked is not None:
+            if (not tracked["worth_saying"]
+                    or round(tracked["wanted"]) == round(tracked["written"])):
+                return ""
+            return (f"this recording's bars run "
+                    f"{tracked['tracked_bar_ms'] / 1000.0:.2f} s against "
+                    f"this tab's "
+                    f"{tracked['written_bar_ms'] / 1000.0:.2f} s — the "
+                    f"written {tracked['written']:.0f} BPM should be "
+                    f"about {tracked['wanted']:.0f}")
+        tempo = autosync.written_tempo_gap(
+            self._timeline, report.get("recording_s", 0.0))
+        if tempo is None:
+            return ""
+        off = abs(tempo["ratio"] - 1.0)
+        if off <= autosync.TEMPO_GAP_FLOOR:
+            return ""
+        if round(tempo["wanted"]) == round(tempo["written"]):
+            return ""              # it would name the value it complains of
+        lengths = (f"this tab is {format_time(report.get('tab_s', 0) * 1000)}"
+                   f" and the recording is "
+                   f"{format_time(report.get('recording_s', 0) * 1000)}")
+        wanted = (f"the written {tempo['written']:.0f} BPM should be about "
+                  f"{tempo['wanted']:.0f}")
+        if bars_match:
+            return f"{lengths} — {wanted}"
+        return (f"{lengths} — either {wanted}, or the tab has "
+                f"{off * 100:.0f} % of music the recording does not")
 
     def _auto_sync_report_lines(self, points, report) -> list[str]:
         from pickhero.audio import autosync
@@ -7732,10 +10688,11 @@ class PlayingScreen:
         # player looking for a better recording over a broken link.
         if report.get("source") == "songsterr":
             return self._songsterr_report_lines(points, report)
+        if report.get("source") == "downbeats":
+            return self._downbeat_report_lines(points, report)
         if report.get("wrong_length"):
-            tempo = autosync.written_tempo_gap(
-                self._timeline, report.get("recording_s", 0.0))
-            if tempo is not None and abs(tempo["ratio"] - 1.0) > 0.02:
+            said = self._tempo_gap_sentence(report, bars_match=False)
+            if said:
                 # The tab's bars are all one length, so its tempo is the one
                 # thing wrong with it -- and the right tempo is a number to
                 # act on, where "16 % apart" is not. No offset can repair a
@@ -7750,56 +10707,446 @@ class PlayingScreen:
                 # would have sent the player to change a tempo that is very
                 # nearly right.
                 return [
-                    f"SYNC   this tab is {format_time(report['tab_s'] * 1000)}"
-                    f" and the recording is "
-                    f"{format_time(report['recording_s'] * 1000)} — either "
-                    f"the written {tempo['written']:.0f} BPM should be about "
-                    f"{tempo['wanted']:.0f}, or the tab has "
-                    f"{abs(tempo['ratio'] - 1) * 100:.0f} % of music the "
-                    f"recording does not",
+                    f"SYNC   {said}",
                     "SYNC   no offset or rate can repair either, so nothing "
                     "was stored. Songsterr's bar map can tell them apart "
                     "(Ctrl+U, then Alt+S)",
-                ]
+                ] + self._ends_lines(report, stored=False)
             # Said before anything else and in different words, because it is
             # the one finding here that means "go and get another file"
             # rather than "place a point". The player spent a session on
             # Thunder's sync with a tab a hundred seconds longer than the
             # recording, and nothing on screen ever compared the two numbers.
+            # The LENGTH to go looking for, not only the two that do not
+            # fit. Both halves can be the one to replace -- a tab of the
+            # wrong arrangement or a rip of the wrong edit -- and in either
+            # case the actionable number is "about this long", which is what
+            # a player compares against a running time on YouTube or in
+            # their own library. Thunder cost a whole session with a tab a
+            # hundred seconds longer than the recording, and nothing on
+            # screen ever named the length that would have fitted.
             return [
                 f"SYNC   this tab is "
                 f"{format_time(report['tab_s'] * 1000)} long and the "
                 f"recording is {format_time(report['recording_s'] * 1000)} — "
                 f"{report['length_gap'] * 100:.0f} % apart",
-                "SYNC   they are not the same transcription, and no sync can "
-                "bridge that. Nothing was stored — try another tab of this "
-                "song",
-            ]
+                f"SYNC   they are not the same transcription, and no sync "
+                f"can bridge that. Nothing was stored — look for a recording "
+                f"of about {format_time(report['tab_s'] * 1000)}, or a tab "
+                f"of about {format_time(report['recording_s'] * 1000)}",
+            ] + self._ends_lines(report, stored=False)
         if not report["readable"] or len(points) < 2:
             why = (f"{report['usable']} of {report['windows']} windows agreed"
                    + (f", {report['ambiguous']} could not tell one chorus "
                       f"from another" if report["ambiguous"] else ""))
-            return [
+            # FIRST, because where there is one it is the explanation rather
+            # than a detail beside the failure. A tab in the wrong key is
+            # exactly what an unreadable measurement looks like from here:
+            # measured by rolling four real songs' chroma a semitone, the
+            # usable share collapses from 32-42 windows to 3-10 -- and the
+            # rotation test still reads the interval off what is left. The
+            # commonest real case of this fault is a whole tab in the wrong
+            # tuning, which is precisely the branch that used to return
+            # before the answer was reached.
+            return self._key_gap_lines(report) + [
                 f"SYNC   could not read this recording against this tab — "
                 f"{why}",
                 "SYNC   nothing was stored. Shift+N/M to line it up by hand, "
                 "Shift+S to pin it there",
-            ]
+            ] + self._ends_lines(report, stored=False)
         lines = []
         covered = report["covered"]
         span = (f", {format_time(covered[0] * 1000)}–"
                 f"{format_time(covered[1] * 1000)} of "
                 f"{format_time(report['song_s'] * 1000)} covered"
                 if covered else "")
+        lines += self._key_gap_lines(report)
         lines.append(
             f"SYNC   found by listening — {report['usable']} of "
             f"{report['windows']} windows{span}")
-        if report["breaks"]:
-            where = "  ".join(f"{format_time(at * 1000)} ({by:+.1f} s)"
-                              for at, by in report["breaks"][:4])
+        # A CAVEAT and not a refusal: the points are stored and are carrying
+        # the difference. What they cannot carry is the stretch outside their
+        # coverage, where the map extrapolates -- so the cheapest repair for
+        # a song whose written tempo is wrong is the tempo, not more points.
+        said = self._tempo_gap_sentence(report, bars_match=False)
+        if said:
+            lines.append(f"SYNC   {said}")
+        lines += self._ends_lines(report, stored=True)
+        lines += self._break_lines(report)
+        return lines
+
+    def _key_gap_lines(self, report) -> list[str]:
+        """Where this tab is written in another key from the recording.
+
+        *"Das ist der einzige Song bei dem der Anfang 7-7-6-0 komplett
+        schraeg klingt, also meine Gitarre um einen Viertelton anders als
+        das MP3 ist."* The observation was right and the diagnosis was not:
+        his guitar is at A=440 to within a cent and so is the recording, and
+        the first ten bars of that tab are a WHOLE TONE low. Nothing on
+        screen compared the two keys, so it took a session by hand -- the
+        third tab/recording conflict in this file to be measured that way,
+        after Thunder's length and Dry County's bars.
+
+        Said in BARS, because a bar is what he transposes. And said as what
+        it IS: the stretch the difference could be READ over, which is not
+        the same as the stretch it covers. On his own song the run of
+        windows reaches 0:21 where the fault runs to bar 10 at 0:31 -- the
+        windows past it fall below the margin, and claiming an end the
+        measurement does not have would send him to transpose seven bars of
+        ten.
+        """
+        gaps = report.get("key_gaps") or []
+        if not gaps:
+            return []
+        # A DISAGREEMENT names no interval. Measured by rolling whole songs'
+        # chroma: where the fault covers the entire tab the lag map itself is
+        # built from the handful of windows that survived, and on Kid Rock
+        # those put three stretches at +1, -1 and +6 -- the strongest of them
+        # (0.153) pointing the WRONG way. A number there would send him to
+        # transpose a tab the wrong direction, which is worse than saying
+        # less. Eight of the ten synthetic whole-song cases agree and are
+        # named; two abstain, and in both the number would have been a coin
+        # flip. Same rule as the tuning detector's two folds.
+        if len({gap.semitones for gap in gaps}) > 1:
+            where = ", ".join(f"{format_time(g.from_s * 1000)}–"
+                              f"{format_time(g.to_s * 1000)}"
+                              for g in gaps[:3])
+            return [
+                f"SYNC   parts of this tab are not in the recording's key "
+                f"({where}) — but the readings disagree about how far, so "
+                f"no number is worth acting on",
+                "SYNC   check the tuning the tab is written in, and that "
+                "this recording is the same key as the tab",
+            ]
+        lines = []
+        for gap in gaps[:2]:
+            lines.append(f"SYNC   {self._key_gap_sentence(gap)}")
+        if len(gaps) > 2:
+            lines.append(f"SYNC   and {len(gaps) - 2} more stretch"
+                         f"{'es' if len(gaps) > 3 else ''} like it")
+        lines.append(
+            "SYNC   check the bars around it: a tab in the wrong key is not "
+            "a sync problem and no point can repair it "
+            "(tools/transpose_bars.py moves a bar range)")
+        return lines
+
+    def _key_gap_sentence(self, gap) -> str:
+        """One key gap, in bars and semitones.
+
+        One implementation, because the panel and the HUD note both say it
+        and two of them is how one comes to name a different stretch.
+        """
+        from pickhero import played as played_module
+        bars = [m.start_ms for m in self._timeline.measures]
+        first = played_module.bar_of(gap.from_s * 1000.0, bars)
+        last = played_module.bar_of(gap.to_s * 1000.0, bars)
+        where = (f"bars {first}-{last}" if first and last and last > first
+                 else f"bar {first}" if first
+                 else f"{format_time(gap.from_s * 1000)}-"
+                      f"{format_time(gap.to_s * 1000)}")
+        side = "under" if gap.semitones > 0 else "over"
+        n = abs(gap.semitones)
+        return (f"{where} of this tab sit {n} semitone"
+                f"{'s' if n != 1 else ''} {side} the recording — read over "
+                f"{format_time(gap.from_s * 1000)}–"
+                f"{format_time(gap.to_s * 1000)}, the stretch may run "
+                f"further")
+
+    def _ends_lines(self, report, stored: bool) -> list[str]:
+        """Where the tab's music and the recording's music differ at the ENDS.
+
+        *"Ja der Laengencheck soll es vergleichen und mich warnen, wenn es
+        auseinanderlaeuft. Ist nur der erste und letzte Takt mehr/ oder
+        wenige - kann ich es mit einmal Syncen hinkriegen."* The second
+        sentence is the finding: a difference at an end is not a length
+        problem at all. A LEADING one is one constant, so one sync point
+        sets it; a TRAILING one costs the sync nothing, because the picture
+        simply carries on past the last note. Only a difference in the
+        middle means the two files are not the same transcription, and that
+        is what the length verdict answers.
+
+        The length check was NOT moved onto the music span, and the reason
+        is measured rather than argued -- see the comment over
+        `autosync.music_span`: on his own old What's Up pair that reading
+        invents a 12.9 % fault against the matching recording and misses a
+        40-second cut on the other. So this is said BESIDE the verdict and
+        never instead of it.
+
+        `stored` is whether a map was just stored. The leading number is the
+        offset one sync point sets, and where a map was stored the points
+        are already carrying it -- naming it there would be advice to fix
+        something that is fixed. The trailing number is said either way,
+        because it is the answer to "my picture stops while the music plays
+        on" and no map changes it.
+        """
+        ends = report.get("ends")
+        if not ends:
+            return []
+        from pickhero.audio import autosync
+        lines = []
+        lead, tail = ends["lead_s"], ends["tail_s"]
+        if not stored and abs(lead) > autosync.ENDS_LEAD_S:
+            # Signed the tab's way round: positive is a tab whose first note
+            # comes after the music does.
+            which = ("after this tab's first note" if lead > 0 else
+                     "before this tab's first note")
             lines.append(
-                f"SYNC   the tab and the recording part company at {where}"
-                " — check those places by ear")
+                f"SYNC   the recording's music starts {abs(lead):.1f} s "
+                f"{which} — that is one constant, so one sync point "
+                f"(Shift+N/M, then Shift+S) lines it up")
+        if abs(tail) > autosync.ENDS_TAIL_S:
+            if tail < 0:
+                # The bar count is `_silent_tail`'s, which is in the same
+                # panel -- one fact per sentence. What this one adds is the
+                # comparison with the RECORDING, which that line cannot
+                # make: a tab with no empty bars at all can still stop
+                # before the music does.
+                lines.append(
+                    f"SYNC   this tab's music stops {abs(tail):.0f} s before "
+                    f"the recording's. That costs the sync nothing, and it "
+                    f"is why the picture runs out first")
+            else:
+                lines.append(
+                    f"SYNC   this tab writes {tail:.0f} s of music past the "
+                    f"end of the recording. At the END, so no point can "
+                    f"repair it and none is needed")
+        return lines
+
+    def _break_lines(self, report) -> list[str]:
+        """Where the tab and the recording stop being the same music.
+
+        The old line said this in SECONDS and advised "check those places by
+        ear", which points at a sync point -- and a sync point cannot bridge
+        it: `SyncMap` clamps a segment's slope, so a ten-second step over a
+        six-second gap is spread across the music rather than expressed.
+        Measured on the player's own songs: the app named a place and
+        nothing said what it meant, so "check by ear" was the whole of the
+        advice for a thing no amount of ear can fix.
+
+        Said in BARS, because that is the unit the difference really comes
+        in, and under one bar it is not said at all -- music cannot be
+        missing by two thirds of a bar.
+
+        BOTH CAUSES, because nothing in the lag curve tells them apart. A
+        recording that is a different edit and a tab whose riffs recur both
+        produce a staircase that never comes back, and Godsmack's 3.9 bars
+        at 3:58 is almost certainly a window matching the wrong repeat.
+        Naming only the first would send him to replace a recording that is
+        fine -- which is exactly what the first version of this line did to
+        Dry County before `Break.real` learnt to require `localised`.
+
+        And the LINK, because without it neither cause has an action behind
+        it. Songsterr's points were timed against one particular upload --
+        which is why their own player never shows this -- and that video's
+        id has been in the map cached beside the tab all along. Audio from
+        it settles the question either way: it syncs, or it breaks in the
+        same places and the repeats were the answer.
+        """
+        from pickhero.audio import autosync
+        real = [b for b in (report.get("breaks") or []) if b.real]
+        if not real:
+            return self._unreadable_stretch_lines(report)
+        worst = max(real, key=lambda b: abs(b.jump_s))
+        who = ("the tab has {n} bars this recording has not"
+               if worst.jump_s < 0 else
+               "this recording has {n} bars the tab has not")
+        rest = [b for b in real if b is not worst]
+        more = ("" if not rest else
+                ", and " + ("one more at " if len(rest) == 1 else
+                            f"{len(rest)} more at ")
+                + ", ".join(format_time(b.at_s * 1000) for b in rest[:3]))
+        # How wide the uncertainty is, where no window between is readable.
+        # A jump localised to two minutes is not a place anybody can put a
+        # point, and saying the time alone claims it is.
+        # The stretches nobody could read are named in a clause rather than
+        # given lines of their own: Godsmack has one real break and two of
+        # them, and five lines about one song's sync is a panel nobody
+        # finishes reading. They are not breaks (see `Break.real`), but a
+        # player told about one place when there are three has been told the
+        # wrong shape of problem.
+        blind = len([b for b in (report.get("breaks") or [])
+                     if not b.localised and b.bars is not None
+                     and b.bars >= autosync.MIN_BREAK_BARS])
+        unread = ("" if not blind else
+                  f", and the offset moves across "
+                  + ("another stretch" if blind == 1 else
+                     f"{blind} more stretches")
+                  + " nothing could be read in")
+        out = [f"SYNC   {format_time(worst.at_s * 1000)} — "
+               + who.format(n=f"{worst.bars:.1f}") + more + unread,
+               "SYNC   either a different edit of the song, or a passage "
+               "that repeats and the measurement matched the wrong repeat "
+               "— no sync point can bridge either"]
+        video = self._source_video_url()
+        out.append(
+            f"SYNC   audio from {video} — what Songsterr timed its points "
+            f"against — would settle it" if video else
+            "SYNC   no Songsterr link for this song, so no video to name "
+            "— Ctrl+U pastes one")
+        return out
+
+    def _unreadable_stretch_lines(self, report) -> list[str]:
+        """Where the offset moved across a stretch nothing could be read in.
+
+        This is Dry County, and it is the commonest shape of "it syncs at
+        the start and not at the end". A vamp over one chord has no
+        landmarks, so no window in it can be placed; the offset either side
+        differs by ten seconds; and what happened in between is a guess the
+        map makes by drawing a line.
+
+        NOT called a break, because it is not one -- see `Break.real`. What
+        can honestly be said is that the map is interpolating there and how
+        far it has to reach.
+
+        And the bar map is the answer rather than a sync point, which is the
+        useful half: Songsterr's points are one per BAR and need no readable
+        window at all. On the same song the listening leaves this 108-second
+        hole and the bar map follows the recording flat to 0.7 s end to end.
+        """
+        from pickhero.audio import autosync
+        vague = [b for b in (report.get("breaks") or [])
+                 if not b.localised and b.bars is not None
+                 and b.bars >= autosync.MIN_BREAK_BARS]
+        if not vague:
+            return []
+        worst = max(vague, key=lambda b: abs(b.jump_s))
+        out = [f"SYNC   nothing is readable between "
+               f"{format_time(worst.before_s * 1000)} and "
+               f"{format_time(worst.at_s * 1000)}, and the offset moves "
+               f"{abs(worst.jump_s):.1f} s across it — the map draws a "
+               f"straight line through that"]
+        if self._bar_map_available():
+            out.append("SYNC   Songsterr's bar map needs no readable window "
+                       "— one point per bar (Alt+S, then Ctrl+S)")
+        else:
+            out.append(f"SYNC   Shift+N/M and Shift+S pin a point by ear "
+                       f"inside it, or paste a Songsterr link with Ctrl+U "
+                       f"for a per-bar map")
+        return out
+
+    def _source_video_url(self) -> str:
+        """Just the URL of the recording Songsterr timed against, or "".
+
+        `_source_video_line` is the same fact in a sentence; the break line
+        needs the bare link inside a sentence of its own. Both read
+        `songsterr.video_url`, so they cannot name different videos.
+        """
+        if self._source_video_link is None:
+            self._source_video_link = ""
+            if self._song_path:
+                from pickhero.tabs import songsterr
+                try:
+                    self._source_video_link = songsterr.video_url_for(
+                        self._song_path)
+                except Exception:              # noqa: BLE001
+                    self._source_video_link = ""
+        return self._source_video_link
+
+    def _bar_map_tempo_lines(self, report) -> list[str]:
+        """The tempo sentence, with the structural cause ruled out where the
+        bar counts say so.
+
+        Songsterr times one point per bar, so a map of this tab's own bar
+        count is proof that no music is missing -- which is the half the
+        listening can never establish. On Parkway Drive that turns "either
+        the tempo or four per cent of missing music" into the tempo, full
+        stop.
+        """
+        same = (report.get("bars") and
+                report.get("bars") == report.get("measures"))
+        said = self._tempo_gap_sentence(report, bars_match=bool(same))
+        return [f"SYNC   {said}"] if said else []
+
+    def _downbeat_report_lines(self, points, report) -> list[str]:
+        """What tracking the recording's own bar lines did.
+
+        Said as its own answer, never as the listening's: it is the finest
+        measurement in the app -- 12.5 ms against Songsterr's own map, where
+        the listening reads 42 and the DTW path 91 -- and the only one that
+        can be refused for a reason that has nothing to do with the
+        recording, which is that nobody could say which bar is which.
+        """
+        from pickhero.audio import barsync
+        tracked = report.get("tracked_bars") or 0
+        if tracked < 2:
+            return ["SYNC   could not find the bar lines in this recording — "
+                    f"{tracked} tracked",
+                    "SYNC   nothing was stored. Alt+S picks another source"]
+        heard = report.get("listening") or {}
+        base = (f"SYNC   {tracked} bar lines tracked, this tab writes "
+                f"{report['measures']}")
+        # Said on EVERY branch, the refusals included, and that is the point
+        # of it rather than tidiness: the tempo answer is read off the median
+        # tracked bar and needs no labelling at all, so it is there exactly
+        # when the labelling is not. What's Up is the song this feature
+        # exists for and the song whose labelling is refused -- leaving it on
+        # the success path only would have shipped a line nobody could see.
+        said = self._tempo_gap_sentence(report, bars_match=False)
+        tempo = [f"SYNC   {said}"] if said else []
+        if not report.get("agree") and len(heard.get("points") or []) < 2:
+            # The tracker worked and there is nothing to LABEL it with. The
+            # bar lines are cached beside the tab either way, which is the
+            # expensive half of the run.
+            return self._key_gap_lines(report) + tempo + [
+                base,
+                f"SYNC   but nothing could say which tracked line is bar 1 — "
+                f"the listening kept {heard.get('usable', 0)} of "
+                f"{heard.get('windows', 0)} windows, so there is no second "
+                f"opinion to agree with",
+                "SYNC   nothing was stored. The bar lines are kept, so "
+                "another source costs seconds — Alt+S"]
+        share = f"{report['agree'] * 100:.0f} %"
+        if report.get("needs_hand"):
+            # PER SONG, and in the words that say which half failed. The
+            # head is the anchor the whole labelling hangs off; the share is
+            # how much of the song rests on one opinion. Godsmack's opening
+            # agrees perfectly and its later bars do not, What's Up disagrees
+            # from bar 1, and those are different sentences.
+            bad = report.get("first_bad", -1)
+            # Two sentences, because they are two states and "from bar 26"
+            # is a lie about the second: the disagreement is FIRST there, not
+            # from there onward. The head one really is from that bar, since
+            # a wrong anchor carries through everything after it.
+            if (report.get("head_agree") or 0.0) < 1.0:
+                opening = ("the two disagree about the opening bars"
+                           + (f", from bar {bad + 1}" if bad >= 0 else ""))
+            else:
+                opening = (f"they agree about only {share} of the bars"
+                           + (f", the first disagreement at bar {bad + 1}"
+                              if bad >= 0 else ""))
+            return self._key_gap_lines(report) + tempo + [
+                base,
+                f"SYNC   the bar lines are right and the LABELLING is not: "
+                f"{opening}, so which tracked line is bar 1 of THIS "
+                f"song has to be said by hand",
+                "SYNC   nothing was stored. The bar lines are kept, so "
+                "another source costs seconds — Alt+S for the listening or "
+                "Songsterr's bar map, Shift+N/M and Shift+S by hand"]
+        lines = self._key_gap_lines(report)
+        dropped = report.get("spikes") or 0
+        refused = (f", {dropped} refused (no drift could put them there)"
+                   if dropped else "")
+        covered = report.get("covered")
+        span = (f", {format_time(covered[0] * 1000)}–"
+                f"{format_time(covered[1] * 1000)} of "
+                f"{format_time(report.get('song_s', 0) * 1000)} covered"
+                if covered else "")
+        lines.append(
+            f"SYNC   found by tracking the recording — {report['labelled']} "
+            f"of {report['measures']} bars labelled{refused}{span}")
+        lines.append(
+            f"SYNC   the listening and the DTW path agree about {share} of "
+            f"them, which is what says the labelling is right"
+            + (" (cached, so this was seconds)"
+               if report.get("from_cache") else ""))
+        # The same caveat the other two sources carry: a map cannot repair a
+        # written tempo, and outside its coverage it extrapolates.
+        lines += tempo
+        if report["labelled"] < report["measures"] * barsync.NEEDS_HAND:
+            lines.append(
+                "SYNC   the bars with no line of their own are interpolated "
+                "over — the tracker finds fewer bars than a tab writes when "
+                "the music stops")
         return lines
 
     def _songsterr_report_lines(self, points, report) -> list[str]:
@@ -7825,64 +11172,111 @@ class PlayingScreen:
                 "SYNC   nothing was stored. Download the tab from Songsterr "
                 "again, or line it up by hand with Shift+N/M and Shift+S"]
         if not report["readable"] or len(points) < 2:
-            return [
-                f"SYNC   Songsterr's bar map does not fit this recording — "
-                f"{report['usable']} of {report['windows']} windows agreed "
-                f"with it",
-                "SYNC   nothing was stored. Is this the same recording the "
-                "tab was made from?"]
-        return [
+            # The breaks come first here: "is this the same recording" is
+            # the right question and the break line is the answer to it,
+            # with the video that settles it.
+            heard = report.get("listening") or {}
+            also = ("" if not heard else
+                    f", and the listening kept {heard.get('usable', 0)} of "
+                    f"{heard.get('windows', 0)}")
+            return (self._key_gap_lines(report) + self._break_lines(report)
+                    + self._bar_map_tempo_lines(report) + [
+                        f"SYNC   Songsterr's bar map does not fit this "
+                        f"recording — {report['usable']} of "
+                        f"{report['windows']} windows agreed with it{also}",
+                        "SYNC   nothing was stored. Is this the same "
+                        "recording the tab was made from?"])
+        # A dropped bar line is a state, not a detail: Songsterr's bar 0 is
+        # regularly the VIDEO's start rather than the first bar line, and
+        # one such point is a second of correction spread over the music.
+        dropped = report.get("spikes") or 0
+        refused = (f", {dropped} bar line{'s' if dropped > 1 else ''} refused "
+                   f"(no drift could put them there)" if dropped else "")
+        # The map's shape with OUR residual on it, which is what closes the
+        # gap this line used to announce: the bar times alone are 80-92 ms
+        # against the listening's 8-16, and the windows that found the
+        # constant have already measured that difference window by window.
+        refined = report.get("refined") or 0
+        how = ([f"SYNC   refined by {refined} of them — Songsterr's shape, "
+                f"our residual on it, so the {report['scatter_ms']:.0f} ms "
+                f"they disagreed by is taken out rather than averaged"]
+               if refined else
+               ["SYNC   not refined: too few windows to read the map's own "
+                "error, so one constant is the whole of it"])
+        return (self._key_gap_lines(report) + self._break_lines(report)
+                + self._bar_map_tempo_lines(report)) + [
             f"SYNC   from Songsterr's {report['bars']} bar times, lined up "
             f"here at {report['constant_s']:+.2f} s — {report['usable']} of "
             f"{report['windows']} windows agree to "
-            f"{report['scatter_ms']:.0f} ms",
-            "SYNC   coarser than listening (80–90 ms against 10) but it does "
-            "not care that a song repeats itself. Shift+S refines it",
+            f"{report['scatter_ms']:.0f} ms{refused}",
+        ] + how + [
+            "SYNC   it does not care that a song repeats itself, which is "
+            "what the listening cannot do. Shift+S corrects it by ear",
         ]
 
     def _auto_sync_line(self) -> str:
-        """What the panel says while the listening is running."""
+        """What the panel says while the measurement is running.
+
+        The countdown is TICKED here rather than reported from the thread.
+        The downbeat tracker's forecast is recalibrated as its stages finish,
+        so it is only said when a stage ends -- and its last stage is one
+        opaque Viterbi call of twenty-odd seconds. A number that stands still
+        for twenty seconds is indistinguishable from a hang, which is the
+        complaint that produced the forecast in the first place.
+        """
         if self._auto_sync_thread is None:
             return ""
-        fraction, what = self._auto_sync_progress
-        return f"SYNC   {what}… {fraction * 100:.0f} %"
+        fraction, what, left, at = self._auto_sync_progress
+        line = f"SYNC   {what}… {fraction * 100:.0f} %"
+        if not left or left <= 0.0 or at <= 0.0:
+            return line
+        # Floored at zero rather than going negative: a forecast that has run
+        # out is a forecast that was low, and "about 0 s left" is the honest
+        # thing to say about it.
+        rest = max(0.0, left - (time.perf_counter() - at))
+        return f"{line} — about {_countdown_text(rest)} left"
 
     def _set_sync_point(self) -> None:
-        """Remember that the recording is right HERE, and rebuild from all
-        of them.
+        """Remember that the recording is right HERE, on top of the map.
 
         The offset can only say where the recording starts, and for a while
         this took exactly two points -- which is a straight line. The player's
         own measurements say that is not enough: their offset runs -260 ms at
         the start, -1330 ms at 2:57 and back to -260 ms at 4:18, so the best
         straight line corrects by nothing at all and leaves 1.07 s standing in
-        the middle. A band that played without a click does not follow a line,
-        and every point they set is one more piece of it that can be followed.
+        the middle. A band that played without a click does not follow a line.
 
-        It is a repair and not a cure, and it has to be offered as one: the
-        correction is a step at each point, not a curve, because the anchors
-        are the only places the truth is known.
+        What is stored is a CORRECTION -- a residual on top of whatever was
+        measured -- and not a point in the measured list. *"Es ist einfach zu
+        viel Handarbeit für mich."* Dropped into the measured list, one press
+        either deleted a minute of the map (the 30-second rule) or was itself
+        deleted by the map within five seconds (the contradiction rule). On
+        top, the map keeps its shape everywhere and this bends only what the
+        map got wrong -- which is what one press by ear can honestly claim.
+
+        Between two corrections the bend is the straight line joining them;
+        outside the outermost, it is held. See `SyncMap.correction_at`.
         """
         if self._mp3_player is None:
             self._say("No backing track — Shift+U to pick one")
             return
-        # The offset IN FORCE here, not the stored one. On a song that has
-        # never been synced they are the same number. On one that has, the
-        # stored offset is a nudge sitting on top of the map -- and saving
-        # the nudge alone wrote a point unrelated to anything being heard:
-        # a song whose map reads +11.0 s in the solo got a point saying +0,
-        # which does not mend a drifting tail, it destroys a working map.
-        here = (self._playback_ms, self._sync_map().offset_at(self._playback_ms))
-        points = [p for p in self._mp3_anchors()
-                  if abs(p[0] - here[0]) >= MIN_SYNC_SPAN_MS]
-        dropped = len(self._mp3_anchors()) - len(points)
-        points.append(here)
-        points.sort()
-        setter = getattr(self._config, "set_mp3_anchors_for", None)
+        # The nudge is exactly the residual the player just demonstrated, and
+        # it sits on top of the TOTAL -- so the correction to store is what
+        # is already in force here plus the nudge. On a song with no
+        # correction yet those are the same number.
+        sync = self._sync_map()
+        here = (self._playback_ms,
+                sync.correction_at(self._playback_ms) + self._mp3_offset())
+        kept = [c for c in self._mp3_corrections()
+                if not _replaces_correction(c, here)]
+        dropped = len(self._mp3_corrections()) - len(kept)
+        kept.append(here)
+        kept.sort()
+        setter = getattr(self._config, "set_mp3_corrections_for", None)
         if setter is None:
             return
-        setter(self._song_key, points)
-        # The nudge has been spent: it is inside the point now, and left
+        setter(self._song_key, kept)
+        # The nudge has been spent: it is inside the correction now, and left
         # standing it would be applied a second time to the whole song --
         # including the parts the player had already got right.
         self._set_mp3_offset(0.0)
@@ -7961,16 +11355,32 @@ class PlayingScreen:
     def _beyond_sync_line(self) -> str:
         """Said only where the playhead is outside the measured span.
 
-        The map extrapolates past its outermost point from the last
-        segment's slope, which is worth having and is still a guess. How big
-        a guess cannot be modelled honestly, so the size offered is the drift
-        the song ALREADY showed where somebody was listening: a recording
-        that wandered that far under measurement can wander that far again
-        where nobody measured.
+        It names HOW FAR outside, and nothing else. It used to offer
+        `drift_seen_ms()` as the size of the guess, and that is the wrong
+        quantity: the drift over the WHOLE measured span, quoted as the
+        uncertainty over the few seconds being extrapolated.
 
-        Nothing is said inside the span, and nothing on a song with no points
-        at all -- a single stored offset makes no claim to have been measured
-        anywhere, so there is no edge to fall off.
+        Measured on the player's own Californication, where the panel read
+        2217 ms: the two windows that DO cover the opening were read at
+        -3385 and -3443 ms against a map that extrapolates -3658 and -3655,
+        so the guess there is 273 and 212 ms. Eight times smaller than the
+        line claimed -- and the claim is what made a quarter of a second
+        look like a stretch nobody could sync by hand.
+
+        And the obvious replacement is wrong the other way. The local rate
+        at that first point is 0.043 %, which over 34 s predicts 15 ms --
+        eighteen times too small. The error comes from CURVATURE the map
+        never saw, so no number computed from the stored points can bound
+        it, and a line that prints one is guessing with a decimal point on
+        it.
+
+        What IS known is the distance, and that is what a player acts on: a
+        few seconds outside is nothing, a minute outside is worth a point.
+        So the line says how far out it is and which key closes it.
+
+        Nothing is said inside the span, and nothing on a song with no
+        points at all -- a single stored offset makes no claim to have been
+        measured anywhere, so there is no edge to fall off.
         """
         covers = self._sync_map().covers()
         if covers is None:
@@ -7978,61 +11388,119 @@ class PlayingScreen:
         first, last = covers
         if first <= self._playback_ms <= last:
             return ""
-        side = "before" if self._playback_ms < first else "past"
-        drift = self._sync_map().drift_seen_ms()
-        return (f"SYNC   {side} the measured part "
-                f"({_clock_text(first)}–{_clock_text(last)}) — the recording "
-                f"is guessed here, and it drifted {drift:.0f} ms where it was "
-                f"measured. Shift+S pins it.")
+        if self._playback_ms < first:
+            side, gap = "before", first - self._playback_ms
+        else:
+            side, gap = "past", self._playback_ms - last
+        return (f"SYNC   {_gap_text(gap)} {side} the measured part "
+                f"({_clock_text(first)}–{_clock_text(last)}) — nothing here "
+                f"was readable, so the recording is extrapolated. "
+                f"One Shift+S here pins it.")
+
+    def _corrections_label(self) -> str:
+        """How many corrections by ear this song carries, for the help page.
+
+        Its own number rather than folded into the point count: a reader
+        has to be able to tell what `Ctrl+S` would throw away from what it
+        would replace.
+        """
+        fixes = self._mp3_corrections()
+        if not fixes:
+            return "none"
+        return f"{len(fixes)} by ear"
+
 
     def _describe_sync(self, replaced: int = 0) -> None:
-        """The sync points and what they add up to, kept on screen.
+        """The two layers and what they add up to, kept on screen.
 
         Not a note that expires: the player spends minutes moving between
         points, and a message that is gone by then leaves them guessing which
         press the next one will be.
+
+        The measured map and the corrections by ear are said APART, because
+        they are fixed in different places: `Ctrl+S` measures the first again
+        and `Shift+S` adds to the second, and a single count of "17 points"
+        cannot say which of the two a player is looking at.
         """
         points = self._mp3_anchors()
+        fixes = self._mp3_corrections()
         rates = self._sync_map().rates()
-        lines = [
-            "  ".join(f"{_clock_text(at)} {_offset_text(off)}"
-                      for at, off in points)
-        ]
-        if len(points) < 2:
-            lines.append("SYNC 1 of 2 — now go somewhere else in the song, "
-                         "line the recording up with Shift+N/M, Shift+S again")
-        else:
-            spans = "  ".join(f"{(1 / rate - 1) * 100:+.2f} %"
-                              for rate in rates) or "nothing usable"
+        lines: list[str] = []
+        if points:
             # Where the points actually ARE. Beyond the outermost one the map
             # extrapolates, and a song whose points all sit in the first
             # minute is a song whose last four are a guess -- which the
             # panel has to say rather than leave to be discovered.
-            covered = (f"measured {_clock_text(points[0][0])}"
-                       f"–{_clock_text(points[-1][0])} of "
-                       f"{_clock_text(self._timeline.duration_ms)}")
             lines.append(
-                f"SYNC {len(points)} points, {len(rates)} section(s): "
-                f"{spans}   ({covered})")
-            lines.append("SYNC Shift+S adds one, Ctrl+Shift+S clears, "
+                f"{len(points)} measured point(s)   "
+                f"(measured {_clock_text(points[0][0])}"
+                f"–{_clock_text(points[-1][0])} of "
+                f"{_clock_text(self._timeline.duration_ms)})")
+        if fixes:
+            lines.append("by ear: " + "  ".join(
+                f"{_clock_text(at)} {_offset_text(off)}"
+                for at, off in fixes))
+        if not lines:
+            lines.append("nothing measured and nothing corrected yet")
+        if rates:
+            # In SONG order, so the Nth figure is the Nth gap and the panel
+            # agrees with the run log's own mp3_sync_sections line -- a reader
+            # who finds a +11 % in it can then say where it is.
+            #
+            # Listed only while there are few of them. A measured map carries
+            # 40 to 150 points, so one entry per gap is 148 figures across a
+            # line that is centred when it overflows -- which cuts BOTH ends,
+            # the fault the footer, the sync panel and the completion overlay
+            # have each been fixed for once already. Past that, the range is
+            # what a reader can act on: a song whose sections run -0.5 % to
+            # +0.5 % is a band breathing, and one with a +11 % in it has a
+            # point in the wrong place. Only the range is sorted; the figures
+            # themselves never are.
+            spans = [(1 / rate - 1) * 100.0 for rate in rates]
+            lines.append(
+                f"{len(rates)} section(s): "
+                + ("  ".join(f"{v:+.2f} %" for v in spans)
+                   if len(spans) <= MAX_SECTIONS_SHOWN
+                   else f"{min(spans):+.2f} % to {max(spans):+.2f} %"))
+        if fixes and not points and len(fixes) < 2:
+            # With no map underneath, one correction is a constant and
+            # nothing more -- the old "1 of 2" case, and still true there.
+            lines.append("1 of 2 — now go somewhere else in the song, line "
+                         "the recording up with Shift+N/M, Shift+S again")
+        else:
+            lines.append("Shift+S corrects here, Ctrl+Shift+S clears, "
                          "Ctrl+S measures again")
         if replaced:
-            lines.append(f"replaced {replaced} point(s) closer than "
-                         f"{MIN_SYNC_SPAN_MS / 1000:.0f} s to this one")
-        self._sync_lines = ["SYNC   " + lines[0]] + lines[1:]
+            lines.append(f"replaced {replaced} correction(s) too close to "
+                         f"agree with this one — the measured map is "
+                         f"untouched")
+        self._sync_lines = ["SYNC   " + lines[0]] + ["SYNC " + l
+                                                     for l in lines[1:]]
 
     def _clear_sync_rate(self) -> None:
-        """Back to the recording as it was made."""
+        """Back to the recording as it was made.
+
+        The OFFSET goes too, which it did not until a song turned up whose
+        whole sync was a hand-set nudge. Leaving it behind makes "clear"
+        mean "clear most of it": the number that survives was dialled in
+        against a map that no longer exists, and it is then the only thing
+        placing the recording. This is what `_forget_sync_for_new_recording`
+        already does for a file that changed, and it is the same question.
+        It is also the one key that answers "how do I get rid of an offset
+        I no longer want" without pressing Ctrl+M until it reaches zero.
+        """
         self._sync_anchor = None
         self._sync_lines = []
         self._mp3_loaded_build = None
         for name, value in (("set_mp3_anchors_for", []),
+                            ("set_mp3_offset_for", 0.0),
                             ("set_mp3_rate_for", 1.0)):
             setter = getattr(self._config, name, None)
             if setter is not None:
                 setter(self._song_key, value)
         self._config.save()
-        self._say("Recording sync points cleared")
+        self._say("Recording sync cleared — measured points, corrections, "
+                  "rate and offset")
 
     def _set_mp3_offset(self, offset_ms: float) -> None:
         """Store the recording's offset and move the recording to match."""
@@ -8091,16 +11559,29 @@ class PlayingScreen:
             # Two different reasons for the same wait, and a line saying
             # "fitting to 100 % speed" would name neither.
             if abs(self._tempo_factor - 1.0) < 1e-6:
-                what = f"to this tab ({(1 / self._mp3_rate() - 1) * 100:+.2f} %)"
+                what = "to this tuning"
             else:
                 what = f"to {int(self._tempo_factor * 100)} % speed"
-            return (f"Audio: fitting {what} "
-                    f"— {self._mp3_stretch_progress:.0%} — {name}")
-        rate = self._mp3_rate()
-        speed = ("" if abs(rate - 1.0) < 1e-6
-                 else f"  [{(1 / rate - 1) * 100:+.2f} % Shift+S] ")
-        if self._sync_anchor is not None:
-            speed = "  [sync point 1 set — line up near the end, Shift+S] "
+            # Elapsed seconds while nothing can report a fraction, which
+            # is not a special case for one engine: the decode happens
+            # before the first report either way, and Signalsmith is ONE
+            # opaque call that cannot report at all. A percentage standing
+            # at 0 % for ten seconds is what a frozen app looks like.
+            if self._mp3_stretch_progress > 0.0:
+                how = f"{self._mp3_stretch_progress:.0%}"
+            else:
+                waited = max(0.0, time.perf_counter() - self._mp3_stretch_since)
+                how = f"{waited:.0f} s"
+            return f"Audio: fitting {what} — {how} — {name}"
+        # No rate here. It used to print the first sync segment's rate and
+        # offer Shift+S, which was two lies in eight characters: the rate is
+        # a CONSEQUENCE of the stored points rather than something that key
+        # sets, and nothing is built from it any more -- the correction warps
+        # the tab. A number that moves and changes nothing is worse than no
+        # number. What the points cover is in the sync panel, where it can
+        # say which stretch was measured.
+        speed = ("  [sync point 1 set — line up near the end, Shift+S] "
+                 if self._sync_anchor is not None else "")
         return (f"Audio: {_offset_text(self._mp3_offset())}{speed} "
                 f"(Shift+N/M ±10ms, Ctrl ±1s, Ctrl+Shift ±10s) — {name}")
 
@@ -8117,7 +11598,7 @@ class PlayingScreen:
     def _init_guide_player(self, guide_track: BackingTrack) -> None:
         """The written part of the track being played, as something to hear."""
         try:
-            player = MidiPlayer(guide_track)
+            player = MidiPlayer(guide_track, role="guide")
             if player.open():
                 player.set_muted(self._guide_muted)
                 self._guide_player = player
@@ -8127,7 +11608,7 @@ class PlayingScreen:
             print(f"Guide track unavailable: {exc}")
 
     def _toggle_guide_track(self) -> None:
-        """Hear the part you are meant to play, or stop hearing it (Shift+B)."""
+        """Hear the part you are meant to play, or stop hearing it (B)."""
         if self._guide_player is None:
             return
         self._guide_muted = not self._guide_muted
@@ -8156,7 +11637,7 @@ class PlayingScreen:
             print(f"MIDI player init failed: {e}")
 
     def _toggle_backing(self) -> None:
-        """Toggle backing track mute on/off."""
+        """Hear the rest of the band, or stop hearing it (Shift+B)."""
         if self._midi_player is None:
             return
         self._backing_muted = not self._backing_muted

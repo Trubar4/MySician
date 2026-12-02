@@ -11,12 +11,16 @@ from pathlib import Path
 import pygame
 
 from pickhero import dashboard
+from pickhero.audio import output as audio_output
 from pickhero.audio.input import validate_device_index
 from pickhero.config import Config
 from pickhero.progress import ProgressTracker
 from pickhero.tabs.loader import extract_backing_track, load_gp_file
+from pickhero.ui.keys import ctrl_held
+from pickhero.ui import clickable
 from pickhero.ui.colors import set_theme
 from pickhero.ui.calibration_menu import CalibrationMenuScreen
+from pickhero.ui.latency_menu import LatencyMenuScreen
 from pickhero.ui.scrolling import shift_held
 from pickhero.ui.tuner_menu import TunerMenuScreen
 from pickhero.ui.device_menu import DeviceMenuScreen
@@ -30,7 +34,47 @@ from pickhero.ui.scrolling import PlayingScreen
 # Keys that must never fire twice from one hold. See _process_events: the
 # global repeat is 300 ms then every 40 ms, and both of these cross screens
 # that do different things with them.
-NEVER_REPEAT = frozenset({pygame.K_ESCAPE, pygame.K_SPACE})
+#: Keys that may never arrive twice from ONE physical press. Two different
+#: reasons, and the second one cost the player his songs.
+#:
+#: The toggles (escape, space) were here first: a repeat undoes what the
+#: press just did, so an even number of them looks like a dead key.
+#:
+#: DELETE is not a toggle. It ARMS on the first press and DELETES on the
+#: second, so a repeat is not an undo -- it is the confirmation, answered by
+#: the key that asked the question. `set_repeat(300, 40)` makes that 25 a
+#: second: measured on the real song list, **holding DEL for two seconds
+#: removed five songs and all fifteen of their files**, tab, recording and
+#: bar map alike. With the tuning filter on it walks the filtered list, which
+#: is exactly what the player reported -- *"alle Songs mit Drop D Stimmung
+#: sind weg... Alles weg MP3, GP, Map"*.
+#: The keys a HELD press may fire more than once. Everything else is one
+#: press, one action.
+#:
+#: This was the other way round -- a NEVER_REPEAT list of the keys caught
+#: misbehaving -- and it grew four times: escape (left the song AND closed
+#: the app), space (counted in and stopped again), DELETE (emptied a folder
+#: of songs), and then Ctrl+V, which pasted a Songsterr link three times
+#: into the search box on one 400 ms press.
+#:
+#: **The two failure modes are not equal, and that is the whole argument for
+#: inverting it.** Forgetting a key on an opt-OUT list means a destroyed
+#: song, a duplicated paste, a toggle that undoes itself. Forgetting one on
+#: this list means a key that has to be pressed twice instead of held, which
+#: nobody will ever report. So the list that may be wrong is the harmless
+#: one.
+#:
+#: What is here is what a hand really holds down: moving a cursor or a
+#: playhead, eating characters, and the three stepping pairs -- and those
+#: are gated a second time at 150 ms by `_step_key_ready`, because 25 steps
+#: a second walked the practice speed from 100 % to 50 % on one tap.
+MAY_REPEAT = frozenset({
+    pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN,
+    pygame.K_BACKSPACE,
+    pygame.K_PAGEUP, pygame.K_PAGEDOWN,
+    pygame.K_PLUS, pygame.K_MINUS, pygame.K_EQUALS,
+    pygame.K_KP_PLUS, pygame.K_KP_MINUS,
+})
 
 
 class App:
@@ -53,14 +97,25 @@ class App:
         self._load_error: str | None = None
         self._current_song_path: Path | None = None
         self._current_track_index: int | None = None
+        # The tracks this song is being played as, most important first.
+        self._current_merge: list = []
+        self._merge_note: str | None = None
+        #: (notes an easier reading would drop, notes written) for this song.
+        self._simplify_drops: tuple[int, int] = (0, 0)
         # The last file's track list. See _tracks_of.
         self._tracks_cache_key: str | None = None
         self._tracks_cache: list[dict] = []
+        # Which of its tracks are an exact copy of an earlier one, and of
+        # which. See _duplicates_of -- it costs a note extraction per track,
+        # so it is asked once per file.
+        self._dupes_cache_key: str | None = None
+        self._dupes_cache: dict[int, int] = {}
         self._menu: MenuScreen | None = None
         self._playing_screen: PlayingScreen | None = None
         self._device_menu: DeviceMenuScreen | None = None
         self._download_menu: DownloadMenuScreen | None = None
         self._calibration_menu: CalibrationMenuScreen | None = None
+        self._latency_menu: LatencyMenuScreen | None = None
         self._tuner_menu: TunerMenuScreen | None = None
         self._settings_menu: SettingsMenuScreen | None = None
         # Where ESC goes from the device and calibration screens. They are
@@ -88,6 +143,32 @@ class App:
             )
             self._config.audio.device_index = None
             self._config.save()
+
+        # The stored output device, before anything opens the mixer. There is
+        # no validating it first: SDL cannot be asked without a video system
+        # up, and a name it does not know raises on init -- which ensure_mixer
+        # answers by falling back to the system default and SAYING so, in
+        # describe() and on the settings row. Silence is the one outcome this
+        # must not produce.
+        audio_output.set_output_device(self._config.audio.output_device)
+        # **And the mixer is opened HERE, before `pygame.init()`.** That call
+        # initialises every pygame module, the mixer among them, with
+        # pygame's own defaults -- the system default device and a 512-frame
+        # buffer -- and `ensure_mixer` then returns early for the rest of
+        # the session because the mixer is already open. So until this line
+        # the stored output name did nothing at all ("vor dem Sh+A kommt
+        # nichts": Shift+A reopens, which is the only thing that ever
+        # applied it), and the 2048 frames `output.py` exists to ask for
+        # were never in force on any run. A starved output is what this
+        # project went looking for a buffer for in the first place.
+        #
+        # A mixer that is already up is left alone by pygame.init(), so one
+        # call here is one device open, on the right device, with our
+        # buffer. It must never be why the app fails to start: a machine
+        # with no output at all still has the picture, the input and the
+        # scoring, which is why ensure_mixer answers False rather than
+        # raising.
+        audio_output.ensure_mixer()
 
         pygame.init()
         # Fonts and the surfaces drawn with them belong to this
@@ -290,7 +371,7 @@ class App:
                 self._running = False
                 return
 
-            # A TOGGLE NEVER REPEATS. `set_repeat(300, 40)` is one global
+            # ONE PRESS IS ONE KEYDOWN. `set_repeat(300, 40)` is one global
             # setting for every key, and this file has now paid for it three
             # times: a short press on PgDn walking the practice speed from
             # 100 % to 50 %, escape leaving the song AND closing the app on
@@ -303,14 +384,13 @@ class App:
             # then drained together: an even number of them and the song is
             # paused with no sign of why.
             #
-            # Only the keys that toggle. The arrows, the tempo and the size
-            # keys want their repeats, and taking those would be a different
-            # bug. Guarded here rather than on each screen, because this is
-            # the one door every screen's events come through and a screen
-            # added later would otherwise have to remember.
-            if event.type == pygame.KEYUP and event.key in NEVER_REPEAT:
+            # Guarded here rather than on each screen, because this is the
+            # one door every screen's events come through and a screen added
+            # later would otherwise have to remember. See MAY_REPEAT for why
+            # the list says which keys repeat rather than which do not.
+            if event.type == pygame.KEYUP:
                 self._held.discard(event.key)
-            if event.type == pygame.KEYDOWN and event.key in NEVER_REPEAT:
+            if event.type == pygame.KEYDOWN and event.key not in MAY_REPEAT:
                 if event.key in self._held:
                     continue                  # the same press, still down
                 self._held.add(event.key)
@@ -322,39 +402,83 @@ class App:
                 # caller went on drawing to the one it already had.
                 self._apply_display_mode((event.w, event.h))
 
-            # Ctrl+C, on every screen, before anything else can claim it.
-            # *"Kannst du etwas bauen, damit ich Text am Screen markieren
-            # und kopieren kann, oder wenigstens ein generelles Ctrl+C?"* --
-            # asked after typing a 200-character error message back to be
-            # diagnosed, read off a photograph of a monitor.
-            #
-            # Here rather than on each screen, for the same reason the key
-            # repeat guard is here: this is the one door every screen's
-            # events come through, and a screen added later would otherwise
-            # have to remember.
-            # No text-box exception: Ctrl+C is a MODIFIED key and no box on
-            # any screen wants it. Guarding it behind "is anything being
-            # typed" would have switched it off on the search screen, which
-            # is the exact screen it was asked for.
-            if (event.type == pygame.KEYDOWN and event.key == pygame.K_c
-                    and event.mod & pygame.KMOD_CTRL):
-                self._copy_screen()
-                continue
+            # An underlined key word is a button. Here rather than on each
+            # screen, for the reason the key repeat guard and Ctrl+C are
+            # here: this is the one door every screen's events come through
+            # -- and the song list's own O, S, D, G and U are answered
+            # BELOW, by this method, so a screen that dispatched its own
+            # clicks would have five keys that work typed and not clicked.
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                hit = self._link_at(event.pos)
+                if hit is not None:
+                    self._press_link(*hit)
+                    continue
 
-            if self._state == "menu":
-                self._handle_menu_event(event)
-            elif self._state == "playing":
-                self._handle_playing_event(event)
-            elif self._state == "device":
-                self._handle_device_event(event)
-            elif self._state == "download":
-                self._handle_download_event(event)
-            elif self._state == "calibration":
-                self._handle_calibration_event(event)
-            elif self._state == "tuner":
-                self._handle_tuner_event(event)
-            elif self._state == "settings":
-                self._handle_settings_event(event)
+            self._dispatch(event)
+
+    def _dispatch(self, event: pygame.event.Event) -> None:
+        """One event to whatever is on screen, real or from a click."""
+        # Ctrl+C, on every screen, before anything else can claim it.
+        # *"Kannst du etwas bauen, damit ich Text am Screen markieren
+        # und kopieren kann, oder wenigstens ein generelles Ctrl+C?"* --
+        # asked after typing a 200-character error message back to be
+        # diagnosed, read off a photograph of a monitor.
+        #
+        # Here rather than on each screen, for the same reason the key
+        # repeat guard is here: this is the one door every screen's
+        # events come through, and a screen added later would otherwise
+        # have to remember.
+        # No text-box exception: Ctrl+C is a MODIFIED key and no box on
+        # any screen wants it. Guarding it behind "is anything being
+        # typed" would have switched it off on the search screen, which
+        # is the exact screen it was asked for.
+        if (event.type == pygame.KEYDOWN and event.key == pygame.K_c
+                and ctrl_held(event)):
+            self._copy_screen()
+            return
+
+        if self._state == "menu":
+            self._handle_menu_event(event)
+        elif self._state == "playing":
+            self._handle_playing_event(event)
+        elif self._state == "device":
+            self._handle_device_event(event)
+        elif self._state == "download":
+            self._handle_download_event(event)
+        elif self._state == "calibration":
+            self._handle_calibration_event(event)
+        elif self._state == "latency":
+            self._handle_latency_event(event)
+        elif self._state == "tuner":
+            self._handle_tuner_event(event)
+        elif self._state == "settings":
+            self._handle_settings_event(event)
+
+    def _link_at(self, pos):
+        """The underlined key word under `pos` on whatever is on screen."""
+        links = getattr(self._current_screen(), "links", None)
+        return links.at(pos) if links is not None else None
+
+    def _press_link(self, key: int, mod: int) -> None:
+        """A clicked key word: pressed, and then let go.
+
+        The key-up matters as much as the key-down. `Shift+S` and `DEL` both
+        wait for a finger to come off before a second press may mean
+        something else -- one held DEL has already taken a folder of songs --
+        and a click that never let go would arm them for ever.
+        """
+        screen = self._current_screen()
+        # The screen never sees this click, so it cannot let go of its own
+        # text box the way it does for any other click outside it -- and a
+        # letter landing in the search box instead of on the key is exactly
+        # the fault `is_typing` was written for.
+        stop = getattr(screen, "stop_typing", None)
+        if callable(stop) and not stop():
+            # A text editor still owns the keys -- the rename box does, and
+            # a click reaching past it would lose a half-typed name.
+            return
+        self._dispatch(clickable.press(key, mod))
+        self._dispatch(clickable.release(key))
 
     def _current_screen(self):
         """Whatever is being drawn right now, or None."""
@@ -364,6 +488,7 @@ class App:
             "device": self._device_menu,
             "download": self._download_menu,
             "calibration": self._calibration_menu,
+            "latency": self._latency_menu,
             "tuner": self._tuner_menu,
             "settings": self._settings_menu,
         }.get(self._state)
@@ -389,8 +514,14 @@ class App:
             return
         lines = text.count("\n") + 1
         plural = "s" if lines != 1 else ""
-        said = (f"Copied {lines} line{plural} to the clipboard"
-                if put_clipboard(text) else "Could not reach the clipboard")
+        if put_clipboard(text):
+            said = f"Copied {lines} line{plural} to the clipboard"
+        else:
+            # Named, not "could not reach it". The player reported the
+            # clipboard going dead after the first copy and the app had one
+            # sentence for every way that can happen.
+            from pickhero.ui import clipboard
+            said = f"Could not copy — {clipboard.last_error or 'no reason given'}"
         if callable(say):
             say(said)
 
@@ -408,14 +539,15 @@ class App:
         # in `event.mod` at all, and the letter went into the search box.
         # The event's own modifiers are the normal answer, the live keyboard
         # state catches a stale one, and the CHARACTER catches the rest --
-        # a capital U is the request however the layout produced it. With
+        # a capital G is the request however the layout produced it. With
         # caps lock on the two swap over, which is the price and is small:
         # the letter is still typeable, with shift held.
-        # ...but NOT while a song is being renamed. There the capital U is
-        # a letter: U2 is a band, and a text box that swallows a character
-        # is a text box the player cannot finish a name in. Searching is the
-        # case this exception was built for and it keeps it.
-        if (event.type == pygame.KEYDOWN and event.key == pygame.K_u
+        # ...but NOT while a song is being renamed. There the capital G is
+        # a letter: Guns N' Roses starts with one, and a text box that
+        # swallows a character is a text box the player cannot finish a name
+        # in. Searching is the case this exception was built for and it
+        # keeps it.
+        if (event.type == pygame.KEYDOWN and event.key == pygame.K_g
                 and shift_held(event) and not self._menu.is_renaming):
             self._open_tuner("menu")
             return
@@ -436,11 +568,14 @@ class App:
                     songs_dir, config=self._config)
                 self._state = "download"
                 return
+            # G tunes and C calibrates, which is the player's own naming:
+            # "G for Tune and C for Calibrate". One key per action -- U was
+            # a second way to the tuner and a second entry in the footer.
             if event.key == pygame.K_g:
-                self._open_calibration("menu")
-                return
-            if event.key == pygame.K_u:
                 self._open_tuner("menu")
+                return
+            if event.key == pygame.K_c:
+                self._open_calibration("menu")
                 return
 
         if (event.type == pygame.KEYDOWN
@@ -477,14 +612,50 @@ class App:
                 self._config.save()
             self._load_song(self._current_song_path,
                             self._current_track_index,
-                            resume_at_ms=self._playing_screen.position_ms())
+                            resume_at_ms=self._playing_screen.position_ms(),
+                            merge=list(self._current_merge))
             return
         if isinstance(result, tuple) and result[0] == "select_track":
             # Stay where the song is. The screen is rebuilt from scratch, so
             # the position has to be carried over by hand.
             where = self._playing_screen.position_ms()
+            self._remember_merge([])
             self._load_song(self._current_song_path, result[1],
-                            resume_at_ms=where)
+                            resume_at_ms=where, merge=[])
+            return
+        if isinstance(result, tuple) and result[0] == "simplify":
+            # The easier reading, remembered per song: a lead that sits out
+            # the verses is the same tomorrow, and so is a chord voicing you
+            # cannot yet reach.
+            where = self._playing_screen.position_ms()
+            setter = getattr(self._config, "set_simplify_for", None)
+            if setter is not None:
+                setter(self._current_song_path.stem, result[1])
+                self._config.save()
+            self._load_song(self._current_song_path,
+                            self._current_track_index,
+                            resume_at_ms=where,
+                            merge=list(self._current_merge))
+            return
+        if isinstance(result, tuple) and result[0] == "select_merge":
+            # Two tracks played as one part. Remembered per song, because it
+            # is a property of the ARRANGEMENT and not of this sitting -- a
+            # lead that sits out the verses sits out of them tomorrow too.
+            where = self._playing_screen.position_ms()
+            self._remember_merge(result[1])
+            self._load_song(self._current_song_path, result[1][0],
+                            resume_at_ms=where, merge=result[1])
+            return
+        if result == "tuner":
+            # The song keeps everything -- its position, its verdicts, its
+            # matcher -- and gives up only the input device, which the tuner
+            # needs for itself. See PlayingScreen.release_input.
+            letters = self._playing_screen.release_input()
+            song = (self._current_song_path.stem
+                    if self._current_song_path is not None else "")
+            self._tuner_menu = TunerMenuScreen(self._config, letters, song)
+            self._return_to = "playing"
+            self._state = "tuner"
             return
         if result == "menu":
             self._playing_screen.stop_audio()      # writes the sitting
@@ -510,8 +681,8 @@ class App:
             # what puts the sitting in the log.
             self._write_dashboard()
 
-    def _open_device_menu(self, came_from: str) -> None:
-        self._device_menu = DeviceMenuScreen(self._config)
+    def _open_device_menu(self, came_from: str, kind: str = "input") -> None:
+        self._device_menu = DeviceMenuScreen(self._config, kind)
         self._return_to = came_from
         self._state = "device"
 
@@ -519,6 +690,27 @@ class App:
         self._calibration_menu = CalibrationMenuScreen(self._config)
         self._return_to = came_from
         self._state = "calibration"
+
+    def _open_latency(self, came_from: str) -> None:
+        """The latency wizard, on the tuning of the song under the cursor.
+
+        The same reason the tuner opens that way: the list already shows the
+        tuning on every row, so asking the player to dial it in again is
+        asking for something the app has. It decides WHICH string to ask for
+        -- never the low E, which `yinfast` folds to a third of its pitch.
+        """
+        from pickhero.audio.note_utils import tuning_for_notes
+        letters, _song = self._menu.selected_tuning() if self._menu else ("", "")
+        self._latency_menu = LatencyMenuScreen(
+            self._config, tuning_for_notes(letters))
+        self._return_to = came_from
+        self._state = "latency"
+
+    def _handle_latency_event(self, event: pygame.event.Event) -> None:
+        result = self._latency_menu.handle_event(event)
+        if result == "back":
+            self._latency_menu = None
+            self._state = self._return_to or "menu"
 
     def _handle_settings_event(self, event: pygame.event.Event) -> None:
         result = self._settings_menu.handle_event(event)
@@ -531,8 +723,12 @@ class App:
             self._state = "menu"
         elif result == "device":
             self._open_device_menu("settings")
+        elif result == "output":
+            self._open_device_menu("settings", "output")
         elif result == "calibration":
             self._open_calibration("settings")
+        elif result == "latency":
+            self._open_latency("settings")
         elif result == "songs":
             self._choose_songs_folder()
 
@@ -570,6 +766,8 @@ class App:
         result = self._device_menu.handle_event(event)
         if result in ("back", "selected"):
             if result == "selected":
+                # The song list names the INPUT device, so only that pick
+                # changes what it has to redraw.
                 self._menu.refresh_device_name()
             self._device_menu = None
             self._state = self._return_to
@@ -643,10 +841,51 @@ class App:
                    if t.get("is_guitar") and not t.get("is_percussion")]
         return guitars or [t["index"] for t in tracks]
 
-    def _track_options(self, path: Path) -> list[tuple[int, str]]:
-        """(index, label) for every track worth offering."""
+    def _duplicates_of(self, path: Path) -> dict[int, int]:
+        """Offered tracks that play exactly an earlier one, and which, cached.
+
+        Measured over the songs to hand: 64-253 ms for a real GP8 file,
+        once, on the same song open that already builds three timelines and
+        a backing track. A file's tracks cannot change while it is sitting
+        there being played, which is the rule `_tracks_of` already follows.
+        """
+        key = str(path)
+        if self._dupes_cache_key != key:
+            from pickhero.tabs.loader import duplicate_tracks
+            try:
+                self._dupes_cache = duplicate_tracks(
+                    path, self._playable_track_indices(path))
+            except Exception:
+                self._dupes_cache = {}
+            self._dupes_cache_key = key
+        return self._dupes_cache
+
+    def _hidden_tracks(self, path: Path, keep=()) -> dict[int, int]:
+        """The copies to leave out of the picker, mapped to their original.
+
+        *"Spuren, die ident sind, kannst du eine von beiden ausblenden."*
+        The FIRST of a set stays -- a lower index is the one a stored track,
+        a stored merge and every run in the history already point at.
+
+        `keep` is never hidden: the track being played has to be in the list
+        for the `*` to mark a row that exists, and a track of the live merge
+        has to be there for its number to.
+        """
+        keeping = {int(i) for i in keep}
+        return {hidden: first
+                for hidden, first in self._duplicates_of(path).items()
+                if hidden not in keeping}
+
+    def _track_options(self, path: Path, keep=()) -> list[tuple[int, str]]:
+        """(index, label) for every track worth offering.
+
+        The label keeps the track's REAL number, so hiding a copy leaves a
+        gap in them rather than renumbering what a merge and a run history
+        are recorded under.
+        """
         tracks = self._tracks_of(path)
         wanted = set(self._playable_track_indices(path))
+        wanted -= set(self._hidden_tracks(path, keep))
         return [(t["index"], f"{t['index'] + 1}. {t['name']}")
                 for t in tracks if t["index"] in wanted]
 
@@ -663,8 +902,49 @@ class App:
                       (0, y - 4, surface.get_width(), surf.get_height() + 8))
         surface.blit(surf, (12, y))
 
+    def _pin_new(self, song_key: str) -> None:
+        """Freeze this song's NEW mark, if it has one and nothing said so yet.
+
+        Never raises and never writes for a song that has already been
+        played: see `Config.pin_new` for why only one direction is pinned.
+        """
+        try:
+            record = self._progress.get_best(song_key)
+            played = record is not None and record.attempts > 0
+            if self._config.pin_new(song_key, played):
+                self._config.save()
+        except Exception:
+            pass          # a settings file that will not write is not a
+                          # reason a song cannot be opened
+
+    def _remember_merge(self, tracks: list, song_key: str | None = None) -> None:
+        """Store (or clear) a song's merge. Fewer than two tracks is no merge."""
+        setter = getattr(self._config, "set_track_merge_for", None)
+        if song_key is None and self._current_song_path is not None:
+            song_key = self._current_song_path.stem
+        if setter is None or not song_key:
+            return
+        setter(song_key, tracks)
+        self._config.save()
+
+    def _merged_timeline(self, path: Path, merge: list):
+        """The merged plan, or None with a reason the caller can say.
+
+        A merge that cannot be honoured falls back to its PRIMARY rather than
+        to nothing: the player asked for that track plus a filler, and the
+        track alone is most of what they asked for. Silence here would be a
+        song that opens as a different track for a reason nobody can see.
+        """
+        from pickhero.tabs import merge as merge_mod
+        parts = [load_gp_file(path, i) for i in merge]
+        reason = merge_mod.refuse_reason(parts)
+        if reason is not None:
+            return None, reason
+        return merge_mod.merge_by_bar(parts), None
+
     def _load_song(self, path: Path, track_index: int | None = None,
-                   resume_at_ms: float | None = None) -> None:
+                   resume_at_ms: float | None = None,
+                   merge: list | None = None) -> None:
         """Load a GP file and switch to playing state.
 
         `resume_at_ms` keeps the position across an instrument change. The
@@ -683,8 +963,46 @@ class App:
         """
         if self._playing_screen is not None:
             self._playing_screen.stop_audio()
+
+        # Pin the NEW mark before the song can be played. `_load_song` is the
+        # one door every song goes through, and it is reached before a single
+        # attempt can be recorded -- so a song that is new right now stays
+        # marked new however long it is practised, which is what the player
+        # asked for: *"Es geht nur weg, wenn ich es von Hand entferne."*
+        self._pin_new(path.stem)
+
+        # Two tracks played as one part. Read from the song's own settings
+        # when the caller has not said -- which is how OPENING a song picks
+        # its merge up, while changing instrument by hand does not inherit
+        # one. `_gpif_root` caches the parse, so loading two tracks of one
+        # file is one unpack and two extractions.
+        if merge is None:
+            merge = (self._config.track_merge_for(path.stem)
+                     if track_index is None else [])
+        known = {t["index"] for t in self._tracks_of(path)}
+        merge = [int(i) for i in merge if int(i) in known]
+        if len(merge) < 2:
+            merge = []
+
         try:
-            timeline = load_gp_file(path, track_index)
+            if merge:
+                timeline, refused = self._merged_timeline(path, merge)
+                if timeline is None:
+                    # Fall back to the PRIMARY, not to whatever the caller
+                    # asked for before the merge -- the player asked for that
+                    # track plus a filler, and the track alone is most of it.
+                    # And forget the merge: kept, it would refuse again at
+                    # every open, saying the same sentence for ever.
+                    self._merge_note = f"tracks not combined: {refused}"
+                    self._remember_merge([], path.stem)
+                    track_index = merge[0]
+                    merge = []
+                    timeline = load_gp_file(path, track_index)
+                else:
+                    self._merge_note = None
+            else:
+                self._merge_note = None
+                timeline = load_gp_file(path, track_index)
         except Exception as e:
             # Show it, do not just log it: returning to the menu in silence
             # looks like the song was ignored rather than that it failed.
@@ -709,12 +1027,31 @@ class App:
             transpose = getter(path.stem)
         timeline = timeline.transposed(transpose)
 
+        # The easier reading, if this song is set to it: the same tab with
+        # its octave doublings left out. Applied HERE, beside the transpose,
+        # so the matcher and the picture are made from one plan -- and NOT
+        # applied to the backing or the guide, which are extracted from the
+        # file below and go on playing the song as it was written.
+        from pickhero.tabs.simplify import how_much, simplified
+        self._simplify_drops = how_much(timeline)
+        simple = False
+        getter = getattr(self._config, "simplify_for", None)
+        if getter is not None:
+            simple = getter(path.stem)
+        written = timeline
+        if simple:
+            timeline = simplified(timeline)
+
         # Extract backing track (everything EXCEPT the track being played)
+        # -- which for a merge is every track it was built from, or the
+        # filler would be heard twice: once under the hands and once in the
+        # backing.
         chosen = timeline.metadata.track_index
+        playing = set(merge) if merge else {chosen}
         backing_track = None
         try:
             backing_track = extract_backing_track(
-                path, exclude_track_indices={chosen},
+                path, exclude_track_indices=playing,
             )
         except Exception as e:
             print(f"Backing track extraction failed: {e}")
@@ -725,7 +1062,7 @@ class App:
         # other way round -- no second code path to keep in step.
         guide_track = None
         try:
-            others = {t["index"] for t in self._tracks_of(path)} - {chosen}
+            others = {t["index"] for t in self._tracks_of(path)} - playing
             if others or chosen is not None:
                 guide_track = extract_backing_track(
                     path, exclude_track_indices=others,
@@ -749,9 +1086,22 @@ class App:
         self._state = "playing"
         self._current_song_path = path
         self._current_track_index = timeline.metadata.track_index
+        self._current_merge = list(merge)
+        keep = [timeline.metadata.track_index, *merge]
         self._playing_screen.set_track_options(
-            self._track_options(path), timeline.metadata.track_index
+            self._track_options(path, keep), timeline.metadata.track_index,
+            merge, hidden=self._hidden_tracks(path, keep),
+            names={t["index"]: t["name"] for t in self._tracks_of(path)},
         )
+        self._playing_screen.set_simplify(simple, self._simplify_drops,
+                                          written=written)
+        # Both go on one line rather than one overwriting the other: a
+        # status note expires, so the one that lost would simply never be
+        # seen. Either on its own is the ordinary case.
+        notes = [n for n in (self._merge_note,
+                             timeline.metadata.unreadable_line()) if n]
+        if notes:
+            self._playing_screen.say("  —  ".join(notes))
 
         if resume_at_ms is not None:
             # Clamped, because the new track may be shorter than the old one.
@@ -769,6 +1119,8 @@ class App:
             self._playing_screen.update()
         elif self._state == "calibration" and self._calibration_menu is not None:
             self._calibration_menu.update()
+        elif self._state == "latency" and self._latency_menu is not None:
+            self._latency_menu.update()
         elif self._state == "tuner" and self._tuner_menu is not None:
             self._tuner_menu.update()
 
@@ -784,6 +1136,8 @@ class App:
             self._download_menu.render(surface)
         elif self._state == "calibration" and self._calibration_menu is not None:
             self._calibration_menu.render(surface)
+        elif self._state == "latency" and self._latency_menu is not None:
+            self._latency_menu.render(surface)
         elif self._state == "tuner" and self._tuner_menu is not None:
             self._tuner_menu.render(surface)
         elif self._state == "settings" and self._settings_menu is not None:

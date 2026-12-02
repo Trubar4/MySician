@@ -7,6 +7,7 @@ middle -- a +50 ms shift with only 10 ms of scatter, which is a bias and not
 noise, and half the budget of the 100 ms this exists to get under.
 """
 
+import time
 import numpy as np
 import pytest
 
@@ -408,7 +409,8 @@ class TestSayingWhatCouldNotBeRead:
         report = autosync.read_report(
             self._rows(240, lambda t: 0.0 if t < 120 else 10.0))
         assert report["readable"]
-        assert [at for at, _ in report["breaks"]] == [120.0]
+        assert [b.at_s for b in report["breaks"]] == [
+            120.0 + autosync.WINDOW_S / 2]
 
     def test_noise_is_not_readable_at_any_count(self):
         """What's Up: four chords for four minutes, windows matching +9.9,
@@ -448,7 +450,8 @@ class TestATabOfTheWrongLength:
         monkeypatch.setattr(
             autosync, "measure",
             lambda tab, audio, progress=None, tolerance_ms=25.0: (
-                autosync.points_from_rows(rows), rows, (tab_s, rec_s)))
+                autosync.points_from_rows(rows), rows, (tab_s, rec_s),
+                [], None))
         return autosync.find("tab", "audio")
 
     def test_two_lengths_far_apart_are_not_one_song(self, monkeypatch):
@@ -492,17 +495,21 @@ class TestTheBreaksAreTheOnesTheMapHas:
     def test_but_a_real_step_still_is(self):
         rows = [(float(t), 0.0 if t < 120 else 10.0, 0.05)
                 for t in range(0, 240, 6)]
-        assert [at for at, _ in autosync.read_report(rows)["breaks"]] == [120.0]
+        breaks = autosync.read_report(rows)["breaks"]
+        # The window CENTRE, which is what a stored point carries and what
+        # the player reads off his transport. The old UI line printed the
+        # window's START and was ten seconds early on every break it named.
+        assert [b.at_s for b in breaks] == [120.0 + autosync.WINDOW_S / 2]
 
     def test_every_reported_break_is_in_the_stored_points(self):
         rows = [(float(t), 0.0 if t < 120 else 10.0, 0.05)
                 for t in range(0, 240, 6)]
         report = autosync.read_report(rows)
         points = autosync.points_from_rows(rows)
-        for at, by in report["breaks"]:
+        for b in report["breaks"]:
             near = [offset for song_ms, offset in points
-                    if abs(song_ms / 1000.0 - (at + autosync.WINDOW_S / 2)) < 10]
-            assert near, f"the map has nothing at {at}"
+                    if abs(song_ms / 1000.0 - b.at_s) < 10]
+            assert near, f"the map has nothing at {b.at_s}"
 
 
 class TestATabWrittenAtTheWrongTempo:
@@ -537,6 +544,28 @@ class TestATabWrittenAtTheWrongTempo:
         found = autosync.written_tempo_gap(self._tab(), 295.4)
         assert abs(found["ratio"] - 1.0) < 0.01
 
+    def test_a_bar_in_another_signature_is_not_a_tempo_change(self):
+        """Eva Under Fire's "Blow": 84 bars of 4/4 and two of 2/4, all at a
+        constant 126 BPM. Comparing the BARS made this abstain on a song it
+        can answer -- so the comparison is per QUARTER. 3/4 against 6/8 is
+        the same confusion.
+        """
+        measures, at, tempo = [], 0.0, 126.0
+        quarter = 60_000.0 / tempo
+        for i in range(86):
+            beats = 2 if i in (40, 41) else 4
+            length = quarter * beats
+            measures.append(MeasureInfo(index=i, start_ms=at,
+                                        end_ms=at + length, beats=beats,
+                                        beat_type=4))
+            at += length
+        song = Timeline([], SongMetadata(title="t", tempo=126),
+                        measures=measures)
+        assert song.duration_ms == pytest.approx(at, abs=1.0)
+        found = autosync.written_tempo_gap(song, at / 1000.0)
+        assert found is not None
+        assert found["ratio"] == pytest.approx(1.0, abs=0.001)
+
     def test_a_tab_with_tempo_changes_gets_no_single_answer(self):
         """One number cannot describe a file that changes tempo, and a wrong
         number here would send the player to fix something that is right."""
@@ -566,3 +595,246 @@ class TestATabWrittenAtTheWrongTempo:
         assert needed > autosync.MAX_DRIFT_RATE
         assert needed > (1.0 - syncmap.MIN_RATE)
         assert needed > (syncmap.MAX_RATE - 1.0)
+
+
+class TestTheLagSweepWithoutThePythonLoop:
+    """*"Ich habe bei mehreren Songs mehr als 5 min gewartet und es war immer
+    bei 51 oder 52 %."*
+
+    The lag sweep ran `for lag in range(-max_lag, max_lag)` inside a loop over
+    windows -- **70 602 iterations per candidate map** on the player's "Can't
+    Stop", each one slicing and re-normalising a 430x12 array. Two things
+    were wrong with that and only one of them is the clock: it also held the
+    GIL for 70 602 tiny numpy calls, on a worker thread beside a game loop
+    drawing at 60 Hz.
+
+    `seg` is centred per pitch class, so the window's own mean cancels and
+    the whole sweep is a cross-correlation over a divisor that comes off two
+    cumulative sums. Measured: **2.4 s a candidate to 0.15 s**.
+
+    The loop it replaced lives on HERE, as the reference this is checked
+    against. An optimisation that changes the answer is not an optimisation.
+    """
+
+    def _reference(self, tab, rec, fps):
+        """`drift_curve` exactly as it was written, lag by lag."""
+        width = int(autosync.WINDOW_S * fps)
+        step = int(autosync.STEP_S * fps)
+        max_lag = int(autosync.MAX_LAG_S * fps)
+        guard = int(autosync.RUNNER_UP_GUARD_S * fps)
+        rows = []
+        for start in range(0, max(0, len(tab) - width), step):
+            seg = autosync._norm(tab[start:start + width])
+            lags, scores = [], []
+            for lag in range(-max_lag, max_lag):
+                at = start + lag
+                if at < 0 or at + width > len(rec):
+                    continue
+                lags.append(lag)
+                scores.append(
+                    float((seg * autosync._norm(rec[at:at + width])).sum())
+                    / 12)
+            if not scores:
+                continue
+            scores_a, lags_a = np.array(scores), np.array(lags)
+            best = int(np.argmax(scores_a))
+            far = np.abs(lags_a - lags_a[best]) > guard
+            runner = float(scores_a[far].max()) if far.any() else -1.0
+            rows.append((start / fps,
+                         (autosync._refine(lags_a, scores_a, best)
+                          + autosync.FRAME_CENTRE_ROWS) / fps,
+                         float(scores_a[best]) - runner))
+        return rows
+
+    def _pair(self, seed, seconds=90.0, drift=0.0):
+        """A tab and a recording of it, offset by a few seconds."""
+        fps = 21.53
+        rng = np.random.default_rng(seed)
+        n = int(seconds * fps)
+        tab = np.abs(rng.standard_normal((n, 12))).astype(np.float32)
+        shift = int(7 * fps)
+        rec = np.zeros((n + shift, 12), dtype=np.float32)
+        rec[shift:] = tab
+        rec += 0.3 * np.abs(rng.standard_normal(rec.shape)).astype(np.float32)
+        return tab, rec, fps
+
+    @pytest.mark.parametrize("seed", [1, 2, 3])
+    def test_it_reads_exactly_what_the_loop_read(self, seed):
+        tab, rec, fps = self._pair(seed)
+        mine = autosync.drift_curve(tab, rec, fps)
+        theirs = self._reference(tab, rec, fps)
+        assert len(mine) == len(theirs)
+        for (at_a, lag_a, m_a), (at_b, lag_b, m_b) in zip(mine, theirs):
+            assert at_a == at_b
+            assert abs(lag_a - lag_b) < 0.001, "the lag moved by a millisecond"
+            assert abs(m_a - m_b) < 1e-3, "the margin moved"
+
+    def test_it_finds_the_offset_it_was_given(self):
+        """The control: a recording seven seconds behind its tab reads +7."""
+        tab, rec, fps = self._pair(11)
+        rows = autosync.drift_curve(tab, rec, fps)
+        assert rows
+        lags = sorted(lag for _, lag, _ in rows)
+        assert abs(lags[len(lags) // 2] - 7.0) < 0.2, lags[len(lags) // 2]
+
+    def test_a_tab_shorter_than_one_window_reads_nothing(self):
+        fps = 21.53
+        tab = np.ones((int(5 * fps), 12), dtype=np.float32)
+        rec = np.ones((int(60 * fps), 12), dtype=np.float32)
+        assert autosync.drift_curve(tab, rec, fps) == []
+
+    def test_a_recording_shorter_than_one_window_reads_nothing(self):
+        """No lag is valid, so no window may invent a row."""
+        fps = 21.53
+        tab = np.ones((int(60 * fps), 12), dtype=np.float32)
+        rec = np.ones((int(5 * fps), 12), dtype=np.float32)
+        assert autosync.drift_curve(tab, rec, fps) == []
+
+    def test_it_still_reports_and_can_be_cancelled(self):
+        tab, rec, fps = self._pair(4)
+        seen = []
+        autosync.drift_curve(tab, rec, fps, lambda f: seen.append(f) or True)
+        assert seen and seen[-1] == pytest.approx(1.0)
+        with pytest.raises(autosync.Cancelled):
+            autosync.drift_curve(tab, rec, fps, lambda f: False)
+
+    def test_the_scales_are_the_divisor_norm_would_have_used(self):
+        """Asserted against `_norm` itself, not against the arithmetic."""
+        rng = np.random.default_rng(7)
+        rec = np.abs(rng.standard_normal((300, 12))).astype(np.float32)
+        width = 64
+        scale = autosync._window_scales(rec, width)
+        for at in (0, 5, 137, len(rec) - width):
+            window = rec[at:at + width]
+            wanted = np.linalg.norm(
+                window - window.mean(axis=0, keepdims=True), axis=0) + 1e-9
+            assert np.allclose(scale[at], 1.0 / wanted, rtol=1e-4)
+
+    def test_it_is_faster_than_the_loop_it_replaced(self):
+        """The whole point, asserted rather than measured once and trusted.
+
+        Five times is far under the 16 measured here -- a busy machine is
+        allowed to be slow, and a test that pins a ratio is a test that goes
+        red on somebody else's laptop.
+        """
+        tab, rec, fps = self._pair(5, seconds=120.0)
+        t0 = time.perf_counter()
+        self._reference(tab, rec, fps)
+        loop = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        autosync.drift_curve(tab, rec, fps)
+        mine = time.perf_counter() - t0
+        assert mine * 5 < loop, f"{loop:.2f} s against {mine:.2f} s"
+
+
+class TestABreakIsOnlyMusicWhenNothingElseExplainsIt:
+    """A jump across an unreadable stretch is `unknown rate x gap`.
+
+    Dry County is the case, and it was nearly shipped as the opposite. The
+    listening reports 10.3 s between 5:27 and 7:15 with 108 seconds of
+    unreadable vamp in between, and that went into this project's notes --
+    and was told to the player -- as eight bars his recording has not got.
+
+    Songsterr's own map for the same tab refutes it: 241 points against 241
+    bars, biggest single-bar step 1.50 s where a missing eight bars would be
+    24, and the whole 16.6 s is accumulated tempo at 6.6 % across that vamp
+    against the 5 % the drift model allows. His recording was never wrong.
+    """
+
+    def _rows(self, lag_at, seconds=300, margin=0.05, skip=()):
+        return [(float(t), lag_at(t), margin)
+                for t in range(0, seconds, 6) if t not in skip]
+
+    def _tab(self, bar_s=3.0, bars=120):
+        from pickhero.tabs.timeline import NoteEvent, MeasureInfo, Timeline
+        notes = [NoteEvent(timestamp_ms=i * bar_s * 1000, duration_ms=200.0,
+                           midi_note=40, string=6, fret=0, measure=i)
+                 for i in range(bars)]
+        measures = [MeasureInfo(index=i, start_ms=i * bar_s * 1000,
+                                end_ms=(i + 1) * bar_s * 1000)
+                    for i in range(bars)]
+        return Timeline(notes, measures=measures)
+
+    def test_a_step_between_neighbours_is_music(self):
+        rows = self._rows(lambda t: 0.0 if t < 120 else 9.0)
+        breaks = autosync.read_report(rows, self._tab())["breaks"]
+        assert [round(b.bars, 1) for b in breaks] == [3.0]
+        assert breaks[0].real and breaks[0].localised
+
+    def test_the_same_step_across_a_hole_is_not(self):
+        """Identical jump, identical bars -- and nothing was readable for a
+        hundred seconds either side, so nobody knows what the rate was."""
+        # The hole sits BETWEEN the two lag values, which is the whole
+        # case: the last reading before the step and the first after
+        # it are 108 s apart.
+        skip = tuple(range(120, 222, 6))
+        rows = self._rows(lambda t: 0.0 if t < 120 else 9.0, skip=skip)
+        breaks = autosync.read_report(rows, self._tab())["breaks"]
+        assert len(breaks) == 1
+        assert round(breaks[0].bars, 1) == 3.0, "it is still measured"
+        assert not breaks[0].localised and not breaks[0].real
+
+    def test_under_one_bar_is_a_reading_at_a_section_edge(self):
+        """Music cannot be missing by two thirds of a bar. Dry County's two
+        small steps are 0.69 and 0.63 bars."""
+        rows = self._rows(lambda t: 0.0 if t < 120 else 2.0)
+        breaks = autosync.read_report(rows, self._tab())["breaks"]
+        assert breaks and breaks[0].localised
+        assert round(breaks[0].bars, 2) == 0.67 and not breaks[0].real
+
+    def test_a_tab_with_no_bar_grid_says_so_rather_than_counting(self):
+        """None is not zero. Collapsing them would hide a real break."""
+        rows = self._rows(lambda t: 0.0 if t < 120 else 9.0)
+        breaks = autosync.read_report(rows)["breaks"]
+        assert breaks and breaks[0].bars is None and not breaks[0].real
+
+    def test_the_bar_is_read_where_the_break_is(self):
+        """A tempo change must not make the count describe another part of
+        the song: the same 9 s is 3 bars at 3 s and 6 at 1.5."""
+        rows = self._rows(lambda t: 0.0 if t < 120 else 9.0)
+        fast = autosync.read_report(rows, self._tab(bar_s=1.5))["breaks"]
+        assert round(fast[0].bars, 1) == 6.0
+
+    def test_which_side_has_the_music_is_the_sign(self):
+        rows = self._rows(lambda t: 0.0 if t < 120 else -9.0)
+        breaks = autosync.read_report(rows, self._tab())["breaks"]
+        assert breaks[0].jump_s < 0 and round(breaks[0].bars, 1) == 3.0
+
+
+class TestTheBarMapPathNamesBreaksToo:
+    """It had none at all, which made it the one place a recording missing
+    eight bars was never named: it read "69 of 92 windows agree to 200 ms"
+    and stored a map walking 16.6 s.
+
+    Read off `usable_rows`, NOT off the windows that agreed with the
+    constant -- those are the ones a break has already been removed from.
+    """
+
+    def test_the_fit_reports_them(self):
+        from pickhero.tabs.timeline import NoteEvent, MeasureInfo, Timeline
+        bars, bar_s = 60, 3.0
+        notes = [NoteEvent(timestamp_ms=i * bar_s * 1000, duration_ms=200.0,
+                           midi_note=40, string=6, fret=0, measure=i)
+                 for i in range(bars)]
+        measures = [MeasureInfo(index=i, start_ms=i * bar_s * 1000,
+                                end_ms=(i + 1) * bar_s * 1000)
+                    for i in range(bars)]
+        timeline = Timeline(notes, measures=measures)
+        rows = [(float(t), 0.0 if t < 90 else 9.0, 0.05)
+                for t in range(0, 180, 6)]
+        report = autosync._fit_one(
+            {"windows": 0, "usable": 0, "share": 0.0, "ambiguous": 0,
+             "breaks": [], "readable": False, "spikes": 0, "covered": None,
+             "song_s": 0.0, "points": [], "bars": 0},
+            [m.start_ms for m in measures],
+            [i * bar_s for i in range(bars)], rows, 25.0, timeline)
+        assert [round(b.bars, 1) for b in report["breaks"]] == [3.0]
+
+    def test_and_none_where_the_curve_is_flat(self):
+        rows = [(float(t), 0.02, 0.05) for t in range(0, 180, 6)]
+        report = autosync._fit_one(
+            {"windows": 0, "usable": 0, "share": 0.0, "ambiguous": 0,
+             "breaks": [], "readable": False, "spikes": 0, "covered": None,
+             "song_s": 0.0, "points": [], "bars": 0},
+            [0.0, 1000.0], [0.0, 1.0], rows, 25.0, None)
+        assert report["breaks"] == []

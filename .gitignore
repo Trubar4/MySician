@@ -57,6 +57,9 @@ songs/*.wav
 songs/*.m4a
 songs/*.flac
 !songs/.gitkeep
+# ...but the generated diagnostic tabs are fixtures rather than
+# somebody's music, and tools/ does not exist inside the EXE.
+!songs/power_chord_test_*.gp5
 
 # Temp files
 tmp/
@@ -74,7 +77,15 @@ pickhero/_build_stamp.txt
 tools/ffmpeg
 tools/ffmpeg.exe
 
-# What the app writes beside each tab: the bar map it caches, and the
-# song's own settings, which travel with the songs folder.
+# What the app writes beside each tab: the bar map it caches, the song's
+# own settings, and every run of it -- all three travel with the songs
+# folder and none of them belongs in the history. The runs are one
+# character per note of somebody's playing; the player asked for his songs
+# to move between machines "ohne History", and a repository is the one
+# place that is not a machine.
 *.songsterr.json
 *.mysician.json
+*.runs.json
+# ... and the bar lines tracked off the recording. Forty seconds of
+# arithmetic about somebody's own audio file, cached so it is once per song.
+*.downbeats.json

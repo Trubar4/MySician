@@ -288,20 +288,86 @@ class TestInsideTheApp:
             "recording_s": 260.0, "length_gap": 0.0, "wrong_length": False,
         })
 
-    def test_the_listening_is_asked_first_and_kept_when_it_works(
+    def test_the_bar_map_is_asked_first_and_kept_when_it_fits(
             self, tmp_path, monkeypatch):
-        """It is five to ten times finer than the bar map where it works."""
-        asked = []
-        self._listening(monkeypatch, readable=True)
-        self._bar_map(monkeypatch, [0.94, 4.04], asked=asked)
+        """It is a file read beside the tab and it cannot fail, where the
+        listening is seconds of FFT that sometimes reads nothing at all --
+        and this runs by itself when a song opens."""
+        heard = []
+        monkeypatch.setattr(autosync, "find",
+                            lambda *a, **k: heard.append(1) or {})
+        self._bar_map(monkeypatch, [0.94, 4.04])
+        monkeypatch.setattr(autosync, "align_to_bar_times",
+                            lambda tl, path, bars, progress=None: {
+                                "source": "songsterr", "bars": 2,
+                                "measures": 2, "readable": True,
+                                "points": [(0.0, -2150.0), (9231.0, -2160.0)],
+                                "windows": 40, "usable": 38, "ambiguous": 1,
+                                "constant_s": 1.21, "scatter_ms": 76.0,
+                                "breaks": [], "covered": (0.0, 240.0),
+                                "song_s": 260.0, "wrong_bars": False})
         screen = self._screen(tmp_path, monkeypatch, song_id=2333598)
         screen._start_auto_sync()
         self._run(screen)
-        assert asked == [], "Songsterr was asked when it was not needed"
-        assert screen._mp3_anchors() == [(0.0, -100.0), (60_000.0, -120.0)]
+        assert heard == [], "the listening ran when it was not needed"
+        assert screen._mp3_anchors() == [(0.0, -2150.0), (9231.0, -2160.0)]
+        # ... and that it was MADE travels with it, because that is what
+        # decides how far a segment of it may bend. A step in a per-bar map
+        # is music -- a held bar, a fermata -- where a step in a searched
+        # one is a window that matched the wrong chorus.
+        assert screen._config.mp3_map_is_made("song")
+        assert screen._sync_map().made
 
-    def test_and_the_bar_map_takes_over_when_it_does_not(self, tmp_path,
-                                                          monkeypatch):
+    def test_and_the_listening_takes_over_when_the_map_does_not_fit(
+            self, tmp_path, monkeypatch):
+        """Eva Under Fire: the bar map agrees with 2 of 24 windows and the
+        listening with 23. The old default stored "songsterr", which never
+        falls back, so that song got no sync at all."""
+        self._listening(monkeypatch, readable=True)
+        self._bar_map(monkeypatch, [0.94, 4.04])
+        monkeypatch.setattr(autosync, "align_to_bar_times",
+                            lambda tl, path, bars, progress=None: {
+                                "source": "songsterr", "bars": 2,
+                                "measures": 2, "readable": False,
+                                "points": [], "windows": 24, "usable": 2,
+                                "ambiguous": 0, "constant_s": 0.0,
+                                "scatter_ms": 0.0, "breaks": [],
+                                "covered": None, "song_s": 260.0,
+                                "wrong_bars": False})
+        screen = self._screen(tmp_path, monkeypatch, song_id=2333598)
+        screen._start_auto_sync()
+        self._run(screen)
+        assert screen._mp3_anchors() == [(0.0, -100.0), (60_000.0, -120.0)]
+        # The listening CAN match the wrong chorus, so these points get the
+        # tight clamp -- and the bar map's permission must not be left
+        # standing from the attempt before it.
+        assert not screen._config.mp3_map_is_made("song")
+        assert not screen._sync_map().made
+
+    def test_and_neither_says_both_were_tried(self, tmp_path, monkeypatch):
+        """"The bar map does not fit" on its own sends the player to press
+        Alt+S for the thing that has already failed."""
+        self._listening(monkeypatch, readable=False)
+        self._bar_map(monkeypatch, [0.94, 4.04])
+        monkeypatch.setattr(autosync, "align_to_bar_times",
+                            lambda tl, path, bars, progress=None: {
+                                "source": "songsterr", "bars": 2,
+                                "measures": 2, "readable": False,
+                                "points": [], "windows": 24, "usable": 2,
+                                "ambiguous": 0, "constant_s": 0.0,
+                                "scatter_ms": 0.0, "breaks": [],
+                                "covered": None, "song_s": 260.0,
+                                "wrong_bars": False})
+        screen = self._screen(tmp_path, monkeypatch, song_id=2333598)
+        screen._start_auto_sync()
+        self._run(screen)
+        panel = " ".join(screen._sync_lines)
+        assert "2 of 24" in panel
+        assert "listening kept 4 of 40" in panel
+        assert screen._mp3_anchors() == []
+
+    def test_a_long_map_is_fitted_and_stored(self, tmp_path,
+                                              monkeypatch):
         self._listening(monkeypatch, readable=False)
         self._bar_map(monkeypatch,
                       [0.94, 4.04, 7.11, 10.2, 13.27, 16.42, 19.53, 22.62],
@@ -322,8 +388,39 @@ class TestInsideTheApp:
         assert screen._mp3_anchors() == [(0.0, -2150.0), (21539.0, -2160.0)]
         panel = " ".join(screen._sync_lines)
         assert "Songsterr" in panel and "8 bar times" in panel
-        assert "coarser than listening" in panel, \
-            "it is being dressed up as the finer measurement"
+        # Which measurement is under the song, and whether its own error was
+        # read out of the windows. It used to say "coarser than listening
+        # (80-90 ms against 10)", which was true of one constant and is a
+        # lie about a refined map -- see `autosync.residual_curve`. A report
+        # carrying no refinement says so rather than implying one.
+        assert "not refined" in panel, \
+            "a map nobody refined is being presented as a refined one"
+        assert "repeats itself" in panel, \
+            "the one thing it does that the listening cannot is unsaid"
+
+    def test_and_a_refined_one_says_what_was_taken_out(self, tmp_path,
+                                                       monkeypatch):
+        """The gap the refinement closes is the one the old line announced:
+        80-92 ms from the bar times alone against 8-16 from the listening."""
+        self._listening(monkeypatch, readable=False)
+        self._bar_map(monkeypatch, [0.94, 4.04, 7.11, 10.2])
+        monkeypatch.setattr(autosync, "align_to_bar_times",
+                            lambda tl, path, bars, progress=None: {
+                                "source": "songsterr", "bars": 4,
+                                "measures": 4, "readable": True,
+                                "points": [(0.0, -2150.0), (9260.0, -2160.0)],
+                                "windows": 40, "usable": 38, "ambiguous": 1,
+                                "constant_s": 1.21, "scatter_ms": 102.0,
+                                "refined": 35, "breaks": [],
+                                "covered": (0.0, 240.0), "song_s": 260.0,
+                                "wrong_bars": False,
+                            })
+        screen = self._screen(tmp_path, monkeypatch, song_id=2333598)
+        screen._start_auto_sync()
+        self._run(screen)
+        panel = " ".join(screen._sync_lines)
+        assert "refined by 35" in panel and "102 ms" in panel
+        assert "not refined" not in panel
 
     def test_with_no_link_pasted_it_is_never_asked(self, tmp_path, monkeypatch):
         asked = []
@@ -399,13 +496,19 @@ class TestTheChoiceIsThePlayersNotTheApps:
         screen.handle_event(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_s, mod=pygame.KMOD_LCTRL))
 
-    def test_alt_s_walks_the_four_answers(self, tmp_path, monkeypatch):
+    def test_alt_s_walks_every_answer_and_comes_back(self, tmp_path,
+                                                      monkeypatch):
+        """Read off `Config.SYNC_SOURCES` rather than written out, because
+        the list has grown once -- the tracked bar lines -- and a test that
+        names the four it had then is a test that fails for being right."""
+        from pickhero.config import Config
         screen = self._screen(tmp_path, monkeypatch)
+        order = list(Config.SYNC_SOURCES)
         seen = [screen._sync_source()]
-        for _ in range(4):
+        for _ in range(len(order)):
             self._alt_s(screen)
             seen.append(screen._sync_source())
-        assert seen == ["auto", "listen", "songsterr", "hand", "auto"]
+        assert seen == order + [order[0]]
 
     def test_and_says_which_one_it_landed_on(self, tmp_path, monkeypatch):
         screen = self._screen(tmp_path, monkeypatch)
@@ -463,14 +566,25 @@ class TestTheChoiceIsThePlayersNotTheApps:
         assert asked == []
         assert "Ctrl+U" in screen._status_note_text()
 
-    def test_auto_is_still_the_old_behaviour(self, tmp_path, monkeypatch):
-        """A song nobody has decided about has to do something."""
-        asked = self._both(monkeypatch, listening_readable=False)
+    def test_auto_takes_the_map_first_and_falls_back(self, tmp_path,
+                                                      monkeypatch):
+        """A song nobody has decided about has to do something, and after
+        two songs each of which defeated one measurement, the honest
+        something is whichever of the two works."""
+        asked = self._both(monkeypatch, bars_readable=False)
         screen = self._screen(tmp_path, monkeypatch)
         assert screen._sync_source() == "auto"
         self._ctrl_s(screen)
         self._run(screen)
-        assert asked == ["listened", "songsterr"]
+        assert asked == ["songsterr", "listened"]
+
+    def test_and_the_listening_is_not_asked_when_the_map_fits(
+            self, tmp_path, monkeypatch):
+        asked = self._both(monkeypatch)
+        screen = self._screen(tmp_path, monkeypatch)
+        self._ctrl_s(screen)
+        self._run(screen)
+        assert asked == ["songsterr"]
 
     def test_plain_s_still_opens_the_panel(self, tmp_path, monkeypatch):
         """Alt is neither Ctrl nor Shift, so the bare-S branch would have
@@ -877,6 +991,12 @@ class TestAnUndecidedSongStartsOnTheBarMap:
     Now it runs BY ITSELF when a song opens, and the comparison is between
     a file read that cannot fail and seconds of FFT at the moment the player
     is reaching for the space bar.
+
+    **And the first shape of it REWROTE the stored source to "songsterr",
+    which never falls back.** Eva Under Fire's bar map agrees with 2 of 24
+    windows and its listening with 23, so that song stored nothing and the
+    measurement that reads it was never asked. `auto` takes the map first
+    itself now, so nothing is written and the fallback survives.
     """
 
     def _screen(self, tmp_path, monkeypatch, cached=True, source=None,
@@ -909,19 +1029,23 @@ class TestAnUndecidedSongStartsOnTheBarMap:
         return PlayingScreen(_song(), config=config, song_key="song",
                              song_path=str(tab))
 
-    def test_a_cached_bar_map_makes_it_the_source(self, tmp_path,
-                                                  monkeypatch):
+    def test_a_cached_bar_map_is_what_auto_reaches_for_first(
+            self, tmp_path, monkeypatch):
         screen = self._screen(tmp_path, monkeypatch)
         screen.update()
-        assert screen._sync_source() == "songsterr"
+        assert screen._sync_source() == "auto"
+        assert screen._bar_map_available()
 
-    def test_and_it_is_stored_not_just_used(self, tmp_path, monkeypatch):
-        """A default nobody can see is a decision the app made in secret.
-        Stored, so the panel names it and Alt+S can move it."""
+    def test_and_nothing_is_written_behind_the_players_back(self, tmp_path,
+                                                            monkeypatch):
+        """The rewrite made every undecided song an explicit "Songsterr
+        only", which never falls back -- so a song the map cannot place was
+        left with no sync at all and the panel said the player had chosen
+        it."""
         screen = self._screen(tmp_path, monkeypatch)
         screen.update()
-        assert screen._config.sync_source_for("song") == "songsterr"
-        assert "Songsterr's bar map only" in " ".join(
+        assert screen._config.song_sync_source == {}
+        assert "listen" in " ".join(
             t for t, _ in screen.sync_block_lines())
 
     def test_a_stored_link_counts_even_with_no_cache_yet(self, tmp_path,
@@ -929,15 +1053,14 @@ class TestAnUndecidedSongStartsOnTheBarMap:
         screen = self._screen(tmp_path, monkeypatch, cached=False,
                               song_id=2333598)
         screen.update()
-        assert screen._sync_source() == "songsterr"
+        assert screen._bar_map_available()
 
-    def test_a_song_with_no_map_at_all_keeps_listening(self, tmp_path,
-                                                       monkeypatch):
-        """Setting Songsterr on a song with no id would leave Ctrl+S
-        refusing with "no link is stored", which is worse than listening."""
+    def test_a_song_with_no_map_at_all_just_listens(self, tmp_path,
+                                                     monkeypatch):
         screen = self._screen(tmp_path, monkeypatch, cached=False)
         screen.update()
         assert screen._sync_source() == "auto"
+        assert not screen._bar_map_available()
 
     def test_a_song_that_is_already_lined_up_is_not_touched(self, tmp_path,
                                                             monkeypatch):
@@ -1041,7 +1164,8 @@ class TestATabCarriedAcrossWithItsBarMap:
         monkeypatch.setattr(autosync, "find", lambda *a, **k: runs.append(1))
         screen = self._screen(tmp_path, monkeypatch)
         screen.update()
-        assert screen._sync_source() == "songsterr"
+        assert screen._sync_source() == "auto"
+        assert screen._bar_map_available()
         assert screen._auto_sync_thread is not None, \
             "the sync refused instead of measuring"
         screen._auto_sync_thread.join(30)
@@ -1061,3 +1185,403 @@ class TestATabCarriedAcrossWithItsBarMap:
         screen._start_auto_sync()
         assert screen._auto_sync_thread is None
         assert "no bar map is here" in screen._status_note_text()
+
+
+class TestAMapThatBeginsBeforeTheRecordingDoes:
+    """One bad candidate must not take the other forty-three with it.
+
+    Songsterr offered 44 maps for the player's Californication and six of
+    them start before zero, one at -40.25 s. `replace_times` moves every
+    note onto the map, `NoteEvent` refuses a negative timestamp, and
+    `align_to_bar_times` died on the first such candidate -- before any of
+    the 38 good ones had been tried. The song was left with no sync map at
+    all, and its source was pinned to Songsterr so nothing fell back to the
+    listening either. Read with the bad candidates dropped, the same song
+    fits at 48 of 51 windows and 95 ms of scatter.
+    """
+
+    def test_it_does_not_take_the_good_ones_with_it(self, monkeypatch):
+        negative = [t - 40.25 for t in REAL[0]["points"]]
+        report = TestFittingItToARecording()._aligned(
+            monkeypatch, [1.2, 1.25, 1.18, 1.22, 1.21],
+            times=[negative, REAL[0]["points"]])
+        assert report["readable"]
+        assert report["points"]
+
+    def test_the_real_reply_carries_one(self, monkeypatch):
+        """REAL[1] is a genuine Songsterr entry and it starts at -24.21 s."""
+        assert min(REAL[1]["points"]) < 0
+        report = TestFittingItToARecording()._aligned(
+            monkeypatch, [1.2, 1.25, 1.18, 1.22, 1.21],
+            times=[REAL[1]["points"]])
+        assert report["readable"]
+
+    def test_a_map_that_starts_at_zero_is_passed_through_untouched(self):
+        """The control: every candidate that worked before is bit-identical."""
+        assert autosync._from_zero(REAL[0]["points"]) == REAL[0]["points"]
+        assert autosync._from_zero([]) == []
+
+    def test_moving_the_whole_map_moves_the_constant_and_nothing_else(self):
+        """Why this is a normalisation and not a repair.
+
+        The fit looks for ONE constant between the map's clock and this
+        recording's, so shifting every bar by S moves that constant by -S
+        and `start - (time + constant)` is unchanged to the millisecond.
+        Asserted through the real `_fit_one` with the lags moved by the same
+        S, which is what the measurement would really report.
+        """
+        starts = [i * 3077.0 for i in range(8)]
+        times = REAL[0]["points"]
+        rows = [(float(i * 6), 1.2, 0.9) for i in range(6)]
+        base = {"points": [], "windows": 0, "usable": 0, "share": 0.0}
+
+        moved = autosync._from_zero([t - 40.25 for t in times])
+        assert min(moved) >= 0.0
+        # Whatever shift the normalisation chose, not one written down here:
+        # the map moved by `net` seconds, so the recording is found `net`
+        # seconds earlier against it.
+        net = moved[0] - times[0]
+        shifted_rows = [(at, lag - net, margin) for at, lag, margin in rows]
+
+        here = autosync._fit_one(base, starts, times, rows, 25.0)
+        there = autosync._fit_one(base, starts, moved, shifted_rows, 25.0)
+        assert here["points"] == there["points"]
+
+
+class TestOneShapeIsOneCandidate:
+    """Songsterr offered 44 maps for one song and 34 are one curve shifted.
+
+    The fit's whole job is to find one constant, so a map differing from
+    another only by a constant is the same answer written twice -- and each
+    one costs a full drift curve over the song. Measured on the player's
+    Californication: 44 candidates to 11, and the run from 2.6 minutes to
+    42 seconds. *"SYNC comparing bei 50 % bleibt haengen."*
+    """
+
+    def test_shifted_copies_are_one(self):
+        base = REAL[0]["points"]
+        shifted = [[t + d for t in base] for d in (0.0, -25.15, 7.5, 40.0)]
+        assert len(autosync._distinct(shifted)) == 1
+
+    def test_a_different_curve_survives(self):
+        a = REAL[0]["points"]
+        b = [t * 1.01 for t in a]          # a different shape, not a shift
+        assert len(autosync._distinct([a, [x + 9 for x in a], b])) == 2
+
+    def test_the_first_of_a_set_wins(self):
+        """`candidates_for` puts the video Songsterr marked first, and that
+        ordering has to survive the thinning."""
+        base = REAL[0]["points"]
+        out = autosync._distinct([[t + 3.0 for t in base], base])
+        assert out[0] == [t + 3.0 for t in base]
+
+    def test_it_is_really_wired_into_the_fit(self, monkeypatch):
+        """A rule nothing calls is a rule that ships doing nothing."""
+        import numpy as np
+        seen = []
+        monkeypatch.setattr(autosync, "decode",
+                            lambda p, samplerate=44100: (np.zeros(44100), 44100))
+        monkeypatch.setattr(autosync, "chroma_of_audio",
+                            lambda s, r, progress=None: (np.zeros((100, 12)), 21.5))
+        monkeypatch.setattr(autosync, "chroma_of_timeline",
+                            lambda tl, fps: np.zeros((100, 12)))
+        monkeypatch.setattr(autosync, "drift_curve",
+                            lambda *a, **k: seen.append(1) or [])
+        base = REAL[0]["points"]
+        autosync.align_to_bar_times(
+            _song(bars=8), "audio.mp3",
+            [[t + d for t in base] for d in (0.0, 1.0, 2.0, 3.0)])
+        assert len(seen) == 1, "four shifts of one map cost four drift curves"
+
+
+class TestTheSameMapWrittenDownOnTwoDecimals:
+    """*"Es haengt wieder bei comparing 51% fuer 5 Minuten."*
+
+    `_distinct` compared shapes to the MILLISECOND, and Songsterr writes its
+    points to two decimals -- so its own re-uploads of one transcription,
+    which differ from each other by exactly one unit of that 10 ms grid, each
+    counted as a fresh answer worth a full drift curve. On the player's
+    "Can't Stop": 56 offered, 32 distinct to the millisecond, **28 of them
+    within 10 ms of each other**, 75 s of arithmetic here and two to four
+    times that on his laptop. Within `SAME_MAP_MS` the same song gives 5.
+    """
+
+    def _grid(self, base, jitter):
+        """The same map re-rounded onto Songsterr's own 2-decimal grid."""
+        return [round(t + j, 2) for t, j in zip(base, jitter)]
+
+    def test_one_unit_of_songsterrs_grid_is_not_a_new_map(self):
+        base = REAL[0]["points"]
+        nudged = [self._grid(base, [0.01 if i % 3 else -0.01
+                                    for i in range(len(base))])
+                  for _ in range(4)]
+        assert len(autosync._distinct([base] + nudged)) == 1
+
+    def test_a_map_that_really_differs_survives(self):
+        """The four 102-point maps in his file sit up to 940 ms apart."""
+        base = REAL[0]["points"]
+        apart = list(base)
+        apart[3] += 0.94
+        assert len(autosync._distinct([base, apart])) == 2
+
+    def test_one_point_over_the_line_is_enough(self):
+        """It is the WORST disagreement that decides, not the average."""
+        base = REAL[0]["points"]
+        under = list(base)
+        under[4] += autosync.SAME_MAP_MS / 1000.0 * 0.9
+        over = list(base)
+        over[4] += autosync.SAME_MAP_MS / 1000.0 * 1.1
+        assert len(autosync._distinct([base, under])) == 1
+        assert len(autosync._distinct([base, over])) == 2
+
+    def test_a_different_number_of_bars_is_never_the_same_map(self):
+        """A map of another bar count is a map of another tab, whatever its
+        bar lines say -- and `_covers` decides that, not this."""
+        base = REAL[0]["points"]
+        assert len(autosync._distinct([base, list(base[:-1])])) == 2
+
+    def test_everything_dropped_is_within_the_tolerance_of_something_kept(self):
+        """The safety argument, asserted rather than reasoned.
+
+        First-wins clustering is not an equivalence relation -- A and C can
+        each sit within the tolerance of B and further from each other. What
+        it does guarantee is this, and this is what makes dropping safe: no
+        candidate is thrown away that any player could tell from one still
+        being tried.
+        """
+        base = REAL[0]["points"]
+        # Scaled, not shifted: a shift IS the same shape, so a fixture of
+        # shifts would collapse to one and prove nothing. Over this map's
+        # 21.68 s these are ~43 ms apart per step, so neighbours merge and
+        # distant ones do not -- the case the guarantee is about.
+        offered = []
+        for i in range(24):
+            offered.append([round(t * (1.0 + i * 0.002)
+                                  + (i % 5 - 2) * 0.01, 2) for t in base])
+        kept = autosync._distinct(offered)
+        assert 1 < len(kept) < len(offered)
+        for c in offered:
+            shape = [t - c[0] for t in c]
+            assert any(autosync._same_map(shape, [t - k[0] for t in k])
+                       for k in kept), c
+
+    def test_the_shifts_it_already_merged_are_still_merged(self):
+        """The control for the change: nothing that worked before moves."""
+        base = REAL[0]["points"]
+        shifted = [[t + d for t in base] for d in (0.0, -25.15, 7.5, 40.0)]
+        assert len(autosync._distinct(shifted)) == 1
+
+
+class TestTheProgressBarMovesThroughAllOfThem:
+    """`0.5 + 0.5 * (taken + 1) / n * f` restarts at a half for every
+    candidate and reaches 51 % on the first of 44, so a measurement doing
+    exactly what it should reads as a freeze at 50 %."""
+
+    def _run(self, monkeypatch, maps):
+        rows = [(float(i * 6), 1.2, 0.9) for i in range(5)]
+        import numpy as np
+        monkeypatch.setattr(autosync, "decode",
+                            lambda p, samplerate=44100: (np.zeros(44100), 44100))
+        monkeypatch.setattr(autosync, "chroma_of_audio",
+                            lambda s, r, progress=None: (np.zeros((100, 12)), 21.5))
+        monkeypatch.setattr(autosync, "chroma_of_timeline",
+                            lambda tl, fps: np.zeros((100, 12)))
+
+        def curve(tab, rec, fps, progress=None):
+            if progress:
+                for k in range(1, 5):
+                    progress(k / 4)
+            return rows
+        monkeypatch.setattr(autosync, "drift_curve", curve)
+        seen = []
+        autosync.align_to_bar_times(
+            _song(bars=8), "audio.mp3", maps,
+            lambda f, what: seen.append((f, what)) or True)
+        return seen
+
+    def _maps(self, n):
+        """n maps that `_distinct` really keeps, and it is asserted here.
+
+        The step was 0.003, which over this fixture's 21.68 s span is 65 ms
+        -- under `SAME_MAP_MS`, so every one of them was the same map and
+        this class stopped testing what it says once `_distinct` grew a
+        tolerance. A fixture that quietly stops producing its own case is
+        the fault this file writes chapters about, so the guard is in the
+        fixture rather than in somebody's memory.
+        """
+        base = REAL[0]["points"]
+        maps = [[t * (1.0 + i * 0.03) for t in base] for i in range(n)]
+        assert len(autosync._distinct(maps)) == n, "the maps are not distinct"
+        return maps
+
+    def test_it_never_walks_backwards(self, monkeypatch):
+        seen = self._run(monkeypatch, self._maps(6))
+        bars = [f for f, _ in seen]
+        assert bars == sorted(bars), "the percentage went back down"
+
+    def test_it_reaches_the_end(self, monkeypatch):
+        seen = self._run(monkeypatch, self._maps(6))
+        assert max(f for f, _ in seen) == pytest.approx(1.0)
+
+    def test_it_leaves_the_half_on_the_first_candidate(self, monkeypatch):
+        """The whole complaint: 44 candidates put the first one's finish at
+        51 %, and then the next began again at 50."""
+        seen = self._run(monkeypatch, self._maps(20))
+        comparing = [f for f, what in seen if what.startswith("comparing")]
+        assert max(comparing[:4]) > 0.5
+
+    def test_it_says_which_map(self, monkeypatch):
+        seen = self._run(monkeypatch, self._maps(3))
+        words = {what for _, what in seen if what.startswith("comparing")}
+        assert "comparing map 1 of 3" in words
+        assert "comparing map 3 of 3" in words
+
+
+class TestABarLineNoDriftCouldPutThere:
+    """Songsterr's bar 0 for Papa Roach's "Reckless" is the VIDEO's start,
+    not the first bar line: that bar reads 1834 ms where every other bar of
+    the song reads about 2970. `SyncMap` clamps the segment at `MAX_RATE`
+    and spreads the rest over the music -- the `+11.11 %` first section in
+    the player's run log, and the 628 ms the picture was pulled by.
+    """
+
+    def _map(self, bars=20, bar_ms=2926.8, first=None):
+        """A map drifting smoothly at 1 %, with one point movable."""
+        pts = [(i * bar_ms, i * bar_ms * 0.01) for i in range(bars)]
+        if first is not None:
+            pts[0] = (0.0, first)
+        return pts
+
+    def test_a_smooth_map_loses_nothing(self):
+        pts = self._map()
+        assert autosync.without_spikes(pts) == pts
+
+    def test_the_video_start_goes(self):
+        pts = self._map(first=-1091.0)
+        kept = autosync.without_spikes(pts)
+        assert len(kept) == len(pts) - 1
+        assert kept[0][0] == pytest.approx(2926.8)
+
+    def test_only_the_bad_one_goes(self):
+        """One bad point drags the line for the two beside it, so bar 1
+        also fails while bar 0 is still in -- and passes the moment it is
+        gone. Worst first, then measured again."""
+        pts = self._map(first=-1091.0)
+        kept = autosync.without_spikes(pts)
+        assert [p[0] for p in kept] == [p[0] for p in pts[1:]]
+
+    def test_a_spike_in_the_middle_goes_too(self):
+        pts = self._map()
+        pts[7] = (pts[7][0], pts[7][1] + 900.0)
+        kept = autosync.without_spikes(pts)
+        assert len(kept) == len(pts) - 1
+        assert all(p[0] != pts[7][0] for p in kept)
+
+    def test_a_disagreement_nobody_could_see_is_kept(self):
+        """Floored at SPIKE_FLOOR_S, so a reading inside the 100 ms where
+        picture and sound still read as one event is never refused."""
+        pts = self._map()
+        pts[7] = (pts[7][0], pts[7][1] + 80.0)
+        assert autosync.without_spikes(pts) == pts
+
+    def test_it_never_eats_a_short_map(self):
+        pts = [(0.0, 0.0), (1000.0, 900.0), (2000.0, 0.0)]
+        assert len(autosync.without_spikes(pts)) == 3
+
+    def test_the_fit_counts_what_it_dropped(self, monkeypatch):
+        report = TestFittingItToARecording()._aligned(
+            monkeypatch, [1.2, 1.25, 1.18, 1.22, 1.21])
+        assert "spikes" in report
+
+
+class TestTheMapsOwnWindowsRefineIt:
+    """`drift_curve` has already run on the map-warped tab inside the fit.
+
+    `_fit_one` took the MEDIAN of its lags and threw the rest away -- and
+    the rest is the map's own error, window by window, already measured.
+    Scored on windows the curve was NOT fitted to (every other one):
+
+        Parkway Drive   91 ms median / 200 ms p90  ->   4 ms /  9 ms
+        Eva Under Fire  88 / 148                   ->   8 / 16
+        Dry County     183 / 345                   ->  12 / 50
+
+    which closes the 80-92 ms against 8-16 ms this project records for
+    Songsterr's map against the listening, out of numbers that were already
+    there. The follow loop is unmoved (237 -> 237 ms worst on Parkway) and
+    the spike filter drops exactly as many points either way (17 of 149 on
+    Dry County), so neither is paying for it.
+    """
+
+    BARS = [i * 2000.0 for i in range(40)]
+    TIMES = [i * 2.0 for i in range(40)]
+
+    def _rows(self, lag_of):
+        """One window every 6 s with a healthy margin, as drift_curve emits
+        them: `at` is the window START in the warped tab's own time."""
+        return [(float(i * 6), lag_of(i * 6.0), 0.9) for i in range(13)]
+
+    def _fit(self, rows):
+        base = {"points": [], "windows": 0, "usable": 0, "share": 0.0,
+                "refined": 0, "spikes": 0}
+        return autosync._fit_one(base, self.BARS, self.TIMES, rows, 25.0)
+
+    def _offset_at(self, report, song_ms):
+        from pickhero.audio.syncmap import SyncMap
+        return SyncMap(report["points"]).offset_at(song_ms)
+
+    def test_a_constant_error_is_still_one_constant(self):
+        """The control: where every window agrees, the curve is flat and the
+        answer is bit-for-bit what the median gave."""
+        rows = self._rows(lambda at: 1.5)
+        report = self._fit(rows)
+        assert report["refined"] == len(rows)
+        for song_ms in (0.0, 40_000.0, 78_000.0):
+            assert self._offset_at(report, song_ms) == pytest.approx(-1500.0)
+
+    def test_a_sloped_error_is_followed(self):
+        """A map whose own windows say it drifts: 0 at the start and 500 ms
+        by 1:12, which one constant can only split the difference on."""
+        rows = self._rows(lambda at: at / 144.0)       # 0.5 s over 72 s
+        report = self._fit(rows)
+        assert report["refined"] == len(rows)
+        # Each window's reading, reproduced where the window sits. The
+        # window's MIDDLE, because the lag was measured over all 20 s of it.
+        for at, lag, _ in rows:
+            song_ms = (at + autosync.WINDOW_S / 2.0) * 1000.0
+            assert self._offset_at(report, song_ms) == pytest.approx(
+                -lag * 1000.0, abs=15.0)
+
+    def test_and_one_constant_could_not_have(self):
+        """The control for the control: the old answer is off by a quarter
+        of a second at the ends, which is over the 100 ms where picture and
+        sound stop reading as one event."""
+        rows = self._rows(lambda at: at / 144.0)
+        median = sorted(lag for _, lag, _ in rows)[len(rows) // 2]
+        worst = max(abs(lag - median) for _, lag, _ in rows) * 1000.0
+        assert worst > 200.0
+
+    def test_a_window_past_a_break_does_not_refine_it(self):
+        """`BAR_MAP_AGREE_S` ties a window to THIS map's constant. A ten
+        second residual is the two files parting company, and letting it in
+        would warp the map rather than correct it."""
+        rows = self._rows(lambda at: 1.5 + (10.0 if at >= 48 else 0.0))
+        report = self._fit(rows)
+        assert report["refined"] == 8, "a break was read as a correction"
+        assert self._offset_at(report, 70_000.0) == pytest.approx(-1500.0)
+
+    def test_an_ambiguous_window_does_not_refine_it_either(self):
+        """The margin says the window could not tell one chorus from
+        another, and a reading that cannot is not evidence about anything."""
+        rows = [(at, lag, 0.9 if i % 2 else 0.0)
+                for i, (at, lag, _) in enumerate(self._rows(lambda at: 1.5))]
+        assert self._fit(rows)["refined"] == 6
+
+    def test_the_residual_is_held_outside_the_windows_that_measured_it(self):
+        """Not extrapolated, for the reason `SyncMap.correction_at` is not:
+        a slope fitted to a residual says nothing about the stretch nobody
+        could read, and the map underneath carries the drift there."""
+        xs, ys = [10.0, 20.0], [0.1, 0.3]
+        assert autosync.residual_at(0.0, xs, ys) == pytest.approx(0.1)
+        assert autosync.residual_at(15.0, xs, ys) == pytest.approx(0.2)
+        assert autosync.residual_at(900.0, xs, ys) == pytest.approx(0.3)
+        assert autosync.residual_at(5.0, [], []) == 0.0

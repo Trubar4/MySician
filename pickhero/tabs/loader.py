@@ -19,7 +19,9 @@ from pickhero.audio.midi_playback import (
     NOTE_ON, NOTE_OFF, PROGRAM_CHANGE, BackingTrack, MidiEvent,
 )
 from pickhero.tabs import gpx
-from pickhero.tabs.timeline import MeasureInfo, NoteEvent, SongMetadata, Timeline
+from pickhero.tabs.timeline import (MeasureInfo, NoteEvent, SongMetadata,
+                                    Timeline, distinct_reasons, extend_tied,
+                                    note_or_skip)
 
 # GP tick resolution: 960 ticks = 1 quarter note
 TICKS_PER_QUARTER = 960
@@ -278,10 +280,18 @@ def _song_plan(song: guitarpro.Song, tempo_map: TempoMap) -> list[PlayedBar]:
     return played_bars([_bar_repeat(h) for h in headers], starts, ends)
 
 
+
+
 def _extract_notes(track: guitarpro.Track, tempo_map: TempoMap,
-                   plan: Sequence[PlayedBar]) -> list[NoteEvent]:
-    """Extract all playable notes from a track, in playing order."""
+                   plan: Sequence[PlayedBar]) -> tuple[list[NoteEvent],
+                                                       list[str]]:
+    """Extract all playable notes from a track, in playing order.
+
+    Returns the notes and the reasons any note had to be skipped; see
+    `note_or_skip`.
+    """
     notes = []
+    skipped: list[str] = []
     for bar in plan:
         if bar.written_index >= len(track.measures):
             continue        # a track shorter than the song's bar count
@@ -299,43 +309,44 @@ def _extract_notes(track: guitarpro.Track, tempo_map: TempoMap,
                     # A tie (2) is not struck, but it is not nothing either:
                     # it lengthens the note it continues.
                     if note.type.value == 2:
-                        _extend_tied(notes, note.string,
+                        extend_tied(notes, note.string,
                                      timestamp_ms, duration_ms)
                         continue
                     if note.type.value not in (1, 3):
                         continue
                     to_next, slide_in, slide_out = _extract_slides(note)
                     effect = getattr(note, "effect", None)
-                    notes.append(
-                        NoteEvent(
-                            timestamp_ms=timestamp_ms,
-                            duration_ms=duration_ms,
-                            midi_note=note.realValue,
-                            string=note.string,
-                            fret=note.value,
-                            measure=bar.play_index,
-                            duration_quarters=(beat.duration.time
-                                               / _GP_QUARTER_TICKS),
-                            bend=_extract_bend(note),
-                            slide_to_next=to_next,
-                            slide_in=slide_in,
-                            slide_out=slide_out,
-                            # GP flags the note the legato STARTS from, the
-                            # same way it flags a shift slide.
-                            hammer_to_next=bool(
-                                getattr(effect, "hammer", False)
-                            ),
-                            # Type 3 is a dead note: kept as an event because
-                            # it is played, flagged because its written fret
-                            # names a hand position, not a pitch.
-                            let_ring=bool(getattr(effect, "letRing", False)),
-                            dead=note.type.value == 3,
-                            palm_mute=bool(
-                                getattr(effect, "palmMute", False)
-                            ),
-                        )
+                    event = note_or_skip(
+                        skipped,
+                        timestamp_ms=timestamp_ms,
+                        duration_ms=duration_ms,
+                        midi_note=note.realValue,
+                        string=note.string,
+                        fret=note.value,
+                        measure=bar.play_index,
+                        duration_quarters=(beat.duration.time
+                                           / _GP_QUARTER_TICKS),
+                        bend=_extract_bend(note),
+                        slide_to_next=to_next,
+                        slide_in=slide_in,
+                        slide_out=slide_out,
+                        # GP flags the note the legato STARTS from, the
+                        # same way it flags a shift slide.
+                        hammer_to_next=bool(
+                            getattr(effect, "hammer", False)
+                        ),
+                        # Type 3 is a dead note: kept as an event because
+                        # it is played, flagged because its written fret
+                        # names a hand position, not a pitch.
+                        let_ring=bool(getattr(effect, "letRing", False)),
+                        dead=note.type.value == 3,
+                        palm_mute=bool(
+                            getattr(effect, "palmMute", False)
+                        ),
                     )
-    return notes
+                    if event is not None:
+                        notes.append(event)
+    return notes, skipped
 
 
 def _extract_measures(track: guitarpro.Track, tempo_map: TempoMap,
@@ -445,6 +456,43 @@ def _list_gpif_tracks(path: str | Path) -> list[dict]:
             "tuning": {len(pitches) - i: v for i, v in enumerate(pitches)},
         })
     return tracks
+
+
+def duplicate_tracks(path: str | Path,
+                     indices: list[int] | None = None) -> dict[int, int]:
+    """Tracks that play EXACTLY what an earlier track plays, mapped to it.
+
+    Two guitarists are regularly written down as two tracks of the same part:
+    I Prevail's "There's Fear In Letting Go" has its Rhythm and its Lead
+    guitar note for note identical -- same timestamps, pitches, strings and
+    frets, 513 notes each -- so a merge of the two is a no-op (513 in, 513
+    out) and a picker offering both asks a question with one answer.
+
+    Identical means every field of every `NoteEvent`, which is stricter than
+    it sounds and is the only honest test: the midi pitch is the tuning plus
+    the fret, so two tracks with the same notes are in the same tuning, and
+    the comparison covers the bends, the slides and the mutes as well.
+
+    `indices` limits it to the tracks worth asking about; the whole file
+    otherwise. It costs a note extraction per track -- 31 ms each on a real
+    GP8 file -- so the caller is expected to ask once per file and keep the
+    answer. Never raises: a track that will not load simply has no twin.
+    """
+    if indices is None:
+        indices = [t["index"] for t in list_tracks(path)]
+    seen: dict[tuple, int] = {}
+    twins: dict[int, int] = {}
+    for index in indices:
+        try:
+            notes = tuple(load_gp_file(path, index).notes)
+        except Exception:
+            continue
+        if not notes:
+            continue          # an empty track is not a copy of another one
+        first = seen.setdefault(notes, index)
+        if first != index:
+            twins[index] = first
+    return twins
 
 
 #: Every Guitar Pro extension this loader can open. Here rather than in the
@@ -611,29 +659,6 @@ def _gpif_bend(values: dict[str, float]) -> tuple[tuple[float, float], ...]:
     return curve if any(value > 0 for _, value in curve) else ()
 
 
-def _extend_tied(events: list[NoteEvent], string: int,
-                 start_ms: float, duration_ms: float) -> None:
-    """Make the note this one continues last through it.
-
-    A tie is one note written twice, and both formats had only the first
-    half of that right: the continuation was skipped (GP3-5) or played again
-    (GPIF), and in neither case did the note it belongs to get any longer.
-    So a note held across two beats was drawn for one -- or, on a GP6/7/8
-    file, drawn twice, which is what the player reported.
-
-    Nothing is appended: a tied note is not struck, and giving it an event of
-    its own would ask for a pick the music does not contain.
-    """
-    for i in range(len(events) - 1, -1, -1):
-        event = events[i]
-        if event.string == string:
-            # NoteEvent is frozen on purpose -- a note that can be edited in
-            # place is a note some later pass can quietly move.
-            events[i] = replace(event, duration_ms=max(
-                event.duration_ms,
-                start_ms + duration_ms - event.timestamp_ms))
-            return
-
 
 def _parse_gpif_notes(root: ET.Element) -> dict[str, _GpifNote]:
     """Every <Note> in a GPIF score, by id.
@@ -699,6 +724,35 @@ def _parse_gpif_notes(root: ET.Element) -> dict[str, _GpifNote]:
                     pass
         if fret is None or string_val is None:
             continue
+        # GPIF writes Fret -1 for a note whose fret the transcriber left
+        # out, and the only note that happens on is a MUTED one: an X in
+        # the tab has no number beside it, so there is nothing to write.
+        # Measured on the file that prompted this (Bon Jovi, "My Guitar
+        # Lies Bleeding In My Arms"): all ten of its -1 frets carry
+        # <Muted><Enable/></Muted> and they are every muted note in the
+        # file -- octave shapes with the middle string deadened (10/X/8,
+        # 12/X/10, 14/X/12) and muted scratch strums. No capo anywhere:
+        # CapoFret is 0 on all six staves. Guitar Pro's own Midi field for
+        # each of them is the open string MINUS ONE, because it computes a
+        # pitch mechanically from a fret that means "none" -- which is
+        # nonsense by design, since a muted note has no pitch.
+        #
+        # Zero loses nothing and is better in every reader: the display
+        # already prints "X" for a dead note and never its number, the
+        # fret filter lets it through (an X has no fret that can be out of
+        # reach), MusicXML's <fret> must be non-negative so the engraved
+        # page stays valid, and the guide track sounds the open string
+        # rather than a semitone below it. The control is the 801 muted
+        # notes across the player's six other songs: every one carries a
+        # real fret and not one is negative, so this is a transcriber who
+        # left the number off, not a convention we had never read.
+        #
+        # A negative fret on a note that is NOT muted is deliberately left
+        # alone: that number WOULD be shown, and inventing a 0 for it
+        # would put a wrong fret on screen. `note_or_skip` then skips it
+        # and says so.
+        if fret < 0 and dead:
+            fret = 0
         notes[nid] = _GpifNote(
             fret=fret,
             string=string_val,
@@ -914,6 +968,7 @@ def _load_gp7_file(path: str | Path, track_index: int | None = None) -> Timeline
                        [a + b for a, b in zip(bar_start, bar_length)])
 
     note_events: list[NoteEvent] = []
+    skipped: list[str] = []
     measure_infos: list[MeasureInfo] = []
 
     for played in plan:
@@ -950,7 +1005,15 @@ def _load_gp7_file(path: str | Path, track_index: int | None = None) -> Timeline
                         gpif_note = notes_map[nid]
                         fret, gp7_string = gpif_note.fret, gpif_note.string
                         our_string = num_strings - gp7_string
+                        # These two were skipped silently, so a note the
+                        # reader could not place was counted here and not
+                        # there -- the number has to mean one thing. The
+                        # string check stays ahead of the tie branch: a
+                        # seven-string tab must not reach `extend_tied`
+                        # with a string this app does not have.
                         if not 1 <= our_string <= 6:
+                            skipped.append(
+                                f"string must be 1-6, got {our_string}")
                             continue
                         if gp7_string < len(tuning):
                             midi_note = tuning[gp7_string] + fret
@@ -958,14 +1021,17 @@ def _load_gp7_file(path: str | Path, track_index: int | None = None) -> Timeline
                             midi_note = fret  # fallback
 
                         if not 0 <= midi_note <= 127:
+                            skipped.append(
+                                f"midi_note must be 0-127, got {midi_note}")
                             continue
 
                         if gpif_note.tie_to_previous:
-                            _extend_tied(note_events, our_string,
+                            extend_tied(note_events, our_string,
                                          beat_pos_ms, dur_ms)
                             continue
 
-                        note_events.append(NoteEvent(
+                        event = note_or_skip(
+                            skipped,
                             timestamp_ms=beat_pos_ms,
                             duration_ms=dur_ms,
                             midi_note=midi_note,
@@ -981,7 +1047,9 @@ def _load_gp7_file(path: str | Path, track_index: int | None = None) -> Timeline
                             let_ring=gpif_note.let_ring,
                             dead=gpif_note.dead,
                             palm_mute=gpif_note.palm_mute,
-                        ))
+                        )
+                        if event is not None:
+                            note_events.append(event)
 
                     beat_pos_ms += dur_ms
 
@@ -1007,6 +1075,8 @@ def _load_gp7_file(path: str | Path, track_index: int | None = None) -> Timeline
         tempo=int(initial_bpm),
         tuning=tuning_dict,
         track_index=selected_index,
+        unreadable_notes=len(skipped),
+        unreadable_reasons=distinct_reasons(skipped),
     )
 
     return Timeline(note_events, metadata, measures=measure_infos)
@@ -1234,7 +1304,7 @@ def load_gp_file(path: str | Path, track_index: int | None = None) -> Timeline:
                 break
 
     plan = _song_plan(song, tempo_map)
-    notes = _extract_notes(track, tempo_map, plan)
+    notes, skipped = _extract_notes(track, tempo_map, plan)
     measures = _extract_measures(track, tempo_map, plan)
 
     metadata = SongMetadata(
@@ -1245,6 +1315,8 @@ def load_gp_file(path: str | Path, track_index: int | None = None) -> Timeline:
         tempo=song.tempo,
         tuning=_extract_tuning(track),
         track_index=selected_index,
+        unreadable_notes=len(skipped),
+        unreadable_reasons=distinct_reasons(skipped),
     )
 
     return Timeline(notes, metadata, measures=measures)

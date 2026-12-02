@@ -44,7 +44,19 @@ def _song(tuning=None, bars=8):
 
 
 def _screen(tuning=None, transpose=0):
-    screen = PlayingScreen(_song(tuning), config=Config())
+    """A screen on a song WRITTEN in `tuning` and played `transpose` away.
+
+    The timeline carries the tuning being PLAYED -- `_load_song` transposes
+    it before the screen ever sees it -- so the fixture has to move both or
+    it describes a state the app is never in. It used to move only the
+    transpose, which put the written tuning 5 semitones from where the test
+    meant it; that passed only because a tuning with no NAME had no entry of
+    its own in `reachable_tunings` and the written mark collapsed onto the
+    played one.
+    """
+    written = tuning if tuning is not None else _named("Standard")
+    played = {s: v + transpose for s, v in written.items()}
+    screen = PlayingScreen(_song(played), config=Config())
     screen._transpose = transpose
     return screen
 
@@ -59,11 +71,11 @@ class TestTheTuningsAreOneLine:
     """
 
     def _played(self, screen):
-        return [n for n, role in screen.tuning_segments()
+        return [n for n, role, _shift in screen.tuning_segments()
                 if role in ("played", "both")]
 
     def _written(self, screen):
-        return [n for n, role in screen.tuning_segments()
+        return [n for n, role, _shift in screen.tuning_segments()
                 if role in ("written", "both")]
 
     def test_never_more_than_five(self):
@@ -88,22 +100,25 @@ class TestTheTuningsAreOneLine:
         choice anybody would make."""
         screen = _screen(_named("C Standard"), -4)
         order, here = screen._tuning_order()
-        shown = [n for n, _ in screen.tuning_segments()]
+        shown = [n for n, _role, _shift in screen.tuning_segments()]
         written_at = next(i for i, (_, k) in enumerate(order) if k == 0)
         below = min(here, written_at) - (len(order) - len(shown))
         assert below <= scrolling.TUNINGS_BELOW + 1
 
     def test_the_top_of_the_list_is_the_standard_shaped_one(self):
-        screen = _screen(_named("C Standard"), -4)
+        # Written in Standard, played four semitones down: the tunings the
+        # strip offers run UP to the standard-shaped one by construction.
+        screen = _screen(_named("Standard"), -4)
         assert screen.tuning_segments()[-1][0] == "EADGBE"
 
     def test_the_notes_are_the_notes_of_that_tuning(self):
-        screen = _screen(_named("C Standard"), -4)
-        assert ("CFA#D#GC", "played") in screen.tuning_segments()
+        screen = _screen(_named("Standard"), -4)
+        assert ("CFA#D#GC", "played") in [
+            (n, role) for n, role, _shift in screen.tuning_segments()]
 
     def test_a_song_at_its_written_tuning_marks_one_entry_twice(self):
         screen = _screen(_named("Standard"), 0)
-        roles = dict(screen.tuning_segments())
+        roles = {n: role for n, role, _shift in screen.tuning_segments()}
         assert roles["EADGBE"] == "both"
 
     def test_a_song_with_nothing_to_step_to_says_nothing(self):
@@ -310,7 +325,7 @@ class TestTheHelpSaysWhatEverythingIsSetTo:
         would send the player looking for the key that turns it on."""
         screen = _screen()
         assert screen._midi_player is None
-        assert "B: MIDI backing   —" in self._text(screen)
+        assert "Shift+B: the rest of the band   —" in self._text(screen)
 
     def test_the_muted_strings_are_shown_as_strings(self):
         screen = _screen()
@@ -348,6 +363,68 @@ class TestTheRecordedBackingIsInTheFooter:
         assert ("U: MP3 on", "hud_accent") in screen.footer_segments()
         screen._mp3_muted = True
         assert ("U: MP3 off", "hud_text") in screen.footer_segments()
+
+
+class TestWaitModeIsInTheFooter:
+    """Wait mode holds the picture until the written note is played, and it
+    said so nowhere a player can read while playing: only in H and in the
+    settings screen, both of which are shut.
+
+    It cost a week. Two run logs came in reporting "the app is suddenly slow,
+    the bar hangs, then moves briefly, then hangs" -- `wait_mode True`, the
+    song clock standing on 2398 ms for seventeen strikes, and `W` nowhere on
+    the screen. He restarted the laptop twice. And because the setting is
+    stored rather than per song, one accidental press held every song over
+    every restart, which is exactly why it read as a machine fault.
+
+    Only while it is ON, which is the rule the footer already applies to Q:
+    "off" needs no explaining, and the entry APPEARING is the signal.
+    """
+
+    def test_it_is_there_while_it_is_on(self):
+        screen = _screen()
+        screen._wait_mode = True
+        assert any(text.startswith("W: Wait on")
+                   for text, _ in screen.footer_segments())
+
+    def test_and_takes_no_slot_while_it_is_off(self):
+        screen = _screen()
+        screen._wait_mode = False
+        assert not any("Wait" in text for text, _ in screen.footer_segments())
+
+    def test_it_is_highlighted_rather_than_one_more_grey_line(self):
+        screen = _screen()
+        screen._wait_mode = True
+        colour = next(c for text, c in screen.footer_segments()
+                      if text.startswith("W: Wait"))
+        assert colour == "hud_accent"
+
+    def test_the_key_and_the_line_agree(self):
+        """Pressing W moves the thing the line names, both ways."""
+        screen = _screen()
+        screen._wait_mode = False
+
+        def says_wait():
+            return any("Wait" in t for t, _ in screen.footer_segments())
+
+        for expected in (True, False):
+            screen.handle_event(
+                pygame.event.Event(pygame.KEYDOWN, key=pygame.K_w, mod=0,
+                                   unicode="w"))
+            assert screen._wait_mode is expected
+            assert says_wait() is expected
+
+    def test_the_footer_still_fits_on_one_line(self):
+        """His own window is 1280x729, which is the narrowest case to hand.
+
+        A second line would take the room the sheet lays its rows out in,
+        which is the loop this footer has been bitten by once already.
+        """
+        screen = _screen()
+        screen._wait_mode = True
+        for w, h in ((1280, 729), (1366, 768), (1920, 1080)):
+            _, rows, _, _ = screen._footer_geometry(w, h)
+            assert len(rows) == 1, f"{w}x{h} wrapped to {len(rows)} lines"
 
 
 class TestTheChordsOnTheSheet:
@@ -397,16 +474,30 @@ class TestTheChordsOnTheSheet:
         surface = pygame.Surface((1280, 800))
         screen.render(surface)
         with_cards = screen._hud_top_used()
-        screen._chord_mode = False
+        screen._chord_level = scrolling.CHORD_BLOCKS
         assert screen._hud_top_used() < with_cards
 
     def test_the_row_makes_room_for_the_names(self):
         """A name sized to be read at a glance does not fit in the strip a
-        bar number needs, and drawn there anyway it sat on the top string."""
+        bar number needs, and drawn there anyway it sat on the top string.
+
+        **The names do not wait for the cards.** *"Alles wie in der
+        Chordansicht markiert, nur dass oben der Chord selbst wegfaellt."*
+        So the strip follows the SONG -- whether this one has chords in it
+        at all -- and `Shift+C` only decides the grip cards."""
         screen = self._chord_screen()
         screen.render(pygame.Surface((1280, 800)))
         assert screen._sheet_strip() == sheet.CHORD_STRIP
-        screen._chord_mode = False
+        screen._chord_level = scrolling.CHORD_BLOCKS
+        assert screen._sheet_strip() == sheet.CHORD_STRIP, \
+            "the marking stays when the cards go"
+        screen._chord_level = scrolling.CHORD_OFF
+        assert screen._sheet_strip() == sheet.NUMBER_STRIP, \
+            "and goes when the marking itself is switched off"
+
+    def test_a_song_with_no_chords_keeps_the_bar_number_strip(self):
+        screen = PlayingScreen(_song(), config=Config())
+        screen.render(pygame.Surface((1280, 800)))
         assert screen._sheet_strip() == sheet.NUMBER_STRIP
 
     def test_and_the_head_is_sized_for_that_strip(self):
@@ -414,8 +505,9 @@ class TestTheChordsOnTheSheet:
         screen = self._chord_screen()
         screen.render(pygame.Surface((1280, 800)))   # builds the name list
         with_names = screen._sheet_head_px(700)
-        screen._chord_mode = False
-        assert screen._sheet_head_px(700) > with_names
+        plain = PlayingScreen(_song(), config=Config())
+        plain.render(pygame.Surface((1280, 800)))
+        assert plain._sheet_head_px(700) > with_names
 
     def test_two_rows_still_fit_with_the_names_on(self):
         screen = self._chord_screen()
@@ -556,7 +648,7 @@ class TestThePanelSaysWhereTheRecordingStands:
         screen._config.set_mp3_anchors_for(
             screen._song_key, [(0.0, -120.0), (125_000.0, -130.0)])
         said = self._panel(screen)
-        assert "2 sync points" in said and "2:05" in said
+        assert "2 measured points" in said and "2:05" in said
 
     def test_no_recording_means_no_line_about_one(self):
         assert "lined up" not in self._panel(_screen())
@@ -569,3 +661,102 @@ class TestThePanelSaysWhereTheRecordingStands:
         said = self._panel(screen)
         assert "SYNC   0:10 -257 ms" in said
         assert "NOT lined up yet" not in said
+
+
+class TestTheMarkingDoesNotWaitForTheCards:
+    """*"Kannst du es so bauen, dass in der nicht Chord-Ansicht beim Tab
+    alles wie in der Chordansicht markiert wird, nur dass oben der Chord
+    selbst wegfaellt. Mir gefaellt die Darstellung naemlich besser."*
+
+    This file argued that cards and blocks are one idea and must share one
+    key. The player, who is the one reading the screen, says they are two
+    things -- and the reasoning was neither measured nor his.
+    """
+
+    EM = TestTheChordsOnTheSheet.EM
+    AM = TestTheChordsOnTheSheet.AM
+    _chord_screen = TestTheChordsOnTheSheet._chord_screen
+
+    def _screen(self):
+        screen = self._chord_screen()
+        screen.render(pygame.Surface((1280, 800)))
+        return screen
+
+    def _ink(self, screen, level):
+        screen._chord_level = level
+        surface = pygame.Surface((1280, 800))
+        screen.render(surface)
+        return surface
+
+    def test_the_blocks_are_drawn_with_the_cards_off(self):
+        """On the BOARD, where the cards take no room from the music, the two
+        pictures differ only in the corner the cards sit in -- so the music
+        itself must come out pixel for pixel the same."""
+        screen = self._chord_screen()
+        screen._view = "standard"
+        shots = []
+        for mode in (scrolling.CHORD_CARDS, scrolling.CHORD_BLOCKS):
+            screen._chord_level = mode
+            surface = pygame.Surface((1280, 800))
+            screen.render(surface)
+            shots.append(surface)
+        band = pygame.Rect(0, 300, 1280, 300)     # below the cards
+        same = sum(1 for x in range(0, band.width, 5)
+                   for y in range(band.top, band.bottom, 5)
+                   if shots[0].get_at((x, y)) == shots[1].get_at((x, y)))
+        total = len(range(0, band.width, 5)) * len(
+            range(band.top, band.bottom, 5))
+        assert same == total, "the music is marked the same either way"
+
+    def test_and_the_marking_itself_can_be_switched_off(self):
+        """The third rung, and the reason this grew a ladder at all:
+        *"Koennen wir die Chordsgruppierung auch ein und ausschaltbar
+        machen?"* With it off the board must come out exactly as a song with
+        no chords in it does -- which is more than "fewer pixels", since
+        fewer pixels is also what a block drawn in the wrong colour gives."""
+        screen = self._chord_screen()
+        screen._view = "standard"
+        shots = {}
+        for level in (scrolling.CHORD_BLOCKS, scrolling.CHORD_OFF):
+            screen._chord_level = level
+            surface = pygame.Surface((1280, 800))
+            screen.render(surface)
+            shots[level] = surface
+        band = pygame.Rect(0, 300, 1280, 300)
+        differ = sum(1 for x in range(0, band.width, 5)
+                     for y in range(band.top, band.bottom, 5)
+                     if (shots[scrolling.CHORD_BLOCKS].get_at((x, y))
+                         != shots[scrolling.CHORD_OFF].get_at((x, y))))
+        assert differ, "the blocks were never drawn in the first place"
+
+    def test_and_a_song_with_chords_really_marks_something(self):
+        """Without this the class above passes on a board that draws no
+        blocks at all -- two identical empty pictures."""
+        screen = self._chord_screen()
+        screen._view = "standard"
+        screen._chord_level = scrolling.CHORD_BLOCKS
+        marked = pygame.Surface((1280, 800))
+        screen.render(marked)
+        plain = PlayingScreen(_song(), config=Config())
+        plain._view = "standard"
+        bare = pygame.Surface((1280, 800))
+        plain.render(bare)
+        assert screen._chord_blocks_in_view(screen._last_layout), \
+            "this song has no blocks to draw"
+
+    def test_and_the_cards_really_do_go(self):
+        screen = self._screen()
+        self._ink(screen, scrolling.CHORD_CARDS)
+        with_cards = screen._hud_top_used()
+        self._ink(screen, scrolling.CHORD_BLOCKS)
+        assert screen._hud_top_used() < with_cards
+
+    def test_the_music_gets_the_card_band_back(self):
+        """Which is the whole prize: the sheet's room grows by the card band
+        while every block and every name stays where it was."""
+        screen = self._screen()
+        self._ink(screen, scrolling.CHORD_CARDS)
+        _top, with_cards = screen._tab_room(screen._last_layout)
+        self._ink(screen, scrolling.CHORD_BLOCKS)
+        _top, without = screen._tab_room(screen._last_layout)
+        assert without > with_cards

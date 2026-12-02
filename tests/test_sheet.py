@@ -12,7 +12,8 @@ import pytest
 
 from pickhero.tabs.timeline import (MeasureInfo, NoteEvent, SongMetadata,
                                     Timeline)
-from pickhero.ui.sheet import (MIN_GAP_HEADS, QUARTER_HEADS, lay_out, row_at)
+from pickhero.ui.sheet import (MIN_GAP_HEADS, QUARTER_HEADS, bar_units,
+                               head_width_for, lay_out, row_at)
 
 HEAD = 44.0
 WIDTH = 1200.0
@@ -335,3 +336,372 @@ class TestANoteIsAsLongAsItSounds:
                       {"slide_to_next": True}, {}):
             for note in self._placed([extra, {}], gap_ms=120.0):
                 assert note.width >= HEAD
+
+
+class TestReadingAPositionBack:
+    """*"Klick auf Griffbrett in hybrid View, um an eine Stelle zu springen."*
+
+    The sheet is the one view where a pixel is not a time, so the click has
+    to be read back through the very anchors the layout was built from.
+    """
+
+    def _row(self):
+        return lay_out(_song([[0.0, 1000.0], [i * 125.0 for i in range(16)]]),
+                       WIDTH, HEAD)[0]
+
+    def test_it_is_the_inverse_of_the_playhead(self):
+        row = self._row()
+        for placed in row.notes:
+            back = row.ms_at(row.x_at(placed.note.timestamp_ms))
+            assert back == pytest.approx(placed.note.timestamp_ms, abs=0.5)
+
+    def test_a_click_past_either_end_stays_in_the_row(self):
+        row = self._row()
+        assert row.ms_at(-500.0) == row.times[0]
+        assert row.ms_at(WIDTH * 3) == row.times[-1]
+
+    def test_clicking_a_note_lands_on_it_not_just_after_it(self):
+        # A raw position inside a head is already past the note, which is
+        # the one place it is no use.
+        row = self._row()
+        for placed in row.notes:
+            middle = placed.x + placed.width / 2
+            assert row.moment_at(middle) == pytest.approx(
+                placed.note.timestamp_ms, abs=0.5)
+
+    def test_it_snaps_to_the_nearer_of_the_two_it_sits_between(self):
+        row = self._row()
+        a, b = row.xs[0], row.xs[1]
+        assert row.moment_at(a + (b - a) * 0.1) == row.times[0]
+        assert row.moment_at(a + (b - a) * 0.9) == row.times[1]
+
+
+class TestANoteValueIsTheSameWidthWhereverItIsWritten:
+    """One tempo for a song that has twelve is the wrong unit for a sheet.
+
+    *"Beim Song im Anhang passt das Tempo in der Hybrid View nicht. In den
+    Takten 34-45 usw. fährt der Progress-Bar innerhalb eines Taktes mal
+    langsamer und mal schneller. Das heisst kürzere Noten und Pausen und
+    längere Noten können dieselbe Breite haben."*
+
+    Guns N' Roses' "November Rain" is written at a header tempo of 70 and
+    plays at twelve tempos between 70 and 91. Spacing came off the header, so
+    an eighth measured 1.30 heads at 70 BPM and 1.17 at 78 -- across the
+    `MIN_GAP_HEADS` floor of 1.18. Two bars of music apart, the same written
+    rhythm was drawn proportionally in one bar and floored to a sixteenth's
+    width in the next.
+    """
+
+    def _two_tempos(self, slow_ms, fast_ms, header):
+        """Two 4/4 bars of straight eighths, at two different tempos."""
+        notes, measures = [], []
+        start = 0.0
+        for index, bar_ms in enumerate((slow_ms, fast_ms)):
+            measures.append(MeasureInfo(index=index, start_ms=start,
+                                        end_ms=start + bar_ms,
+                                        beats=4, beat_type=4))
+            for i in range(8):
+                notes.append(NoteEvent(timestamp_ms=start + i * bar_ms / 8,
+                                       duration_ms=100.0, midi_note=40,
+                                       string=1, fret=0, measure=index))
+            start += bar_ms
+        return Timeline(notes, SongMetadata(title="t", tempo=header),
+                        measures=measures)
+
+    def _gaps(self, row, bar_lines, which):
+        """The pixel gaps between consecutive anchors inside one bar."""
+        left = bar_lines[which]
+        right = bar_lines[which + 1] if which + 1 < len(bar_lines) else None
+        xs = [x for x in row.xs
+              if x >= left - 1e-6 and (right is None or x <= right + 1e-6)]
+        return [b - a for a, b in zip(xs, xs[1:])]
+
+    def test_an_eighth_is_an_eighth_in_both_bars(self):
+        # 70 BPM and 91 BPM: the two ends of that song's real tempo range.
+        song = self._two_tempos(3428.6, 2637.4, header=70)
+        rows = lay_out(song, 100_000.0, HEAD)       # one row, no justifying
+        assert len(rows) == 1
+        row = rows[0]
+        slow = self._gaps(row, row.bar_lines, 0)
+        fast = self._gaps(row, row.bar_lines, 1)
+        # Inside each bar every gap is one eighth, so every gap is equal...
+        for gaps in (slow, fast):
+            assert max(gaps) == pytest.approx(min(gaps), rel=1e-6)
+        # ...and an eighth is the same WIDTH in both, whatever the tempo.
+        # (A row is justified to the line, so the absolute pixels are the
+        # line's; what the layout decides is the ratio, and it is 1.)
+        assert slow[0] == pytest.approx(fast[0], rel=1e-6)
+
+    def test_an_eighth_asks_for_half_a_quarter_in_every_bar(self):
+        """Before the scale: what the layout wants, in heads."""
+        from pickhero.ui.sheet import _bar_anchors, _widths, quarter_ms
+        song = self._two_tempos(3428.6, 2637.4, header=70)
+        header_quarter = 60_000.0 / 70
+        for bar in song.measures:
+            per_ms = QUARTER_HEADS * HEAD / quarter_ms(bar, header_quarter)
+            widths = _widths(_bar_anchors(bar, song.notes), per_ms,
+                             MIN_GAP_HEADS * HEAD)
+            assert widths == pytest.approx([QUARTER_HEADS * HEAD / 2] * 8,
+                                           rel=1e-6)
+
+    def test_the_fast_bar_used_to_be_floored_and_the_slow_one_not(self):
+        """The bug, written down: it is what the fix has to not do."""
+        song = self._two_tempos(3428.6, 2637.4, header=70)
+        header_quarter = 60_000.0 / 70
+        floor = MIN_GAP_HEADS * HEAD
+        for bar_ms, floored in ((3428.6, False), (2637.4, True)):
+            width = (bar_ms / 8) * QUARTER_HEADS * HEAD / header_quarter
+            assert (width < floor) is floored
+
+    def test_the_playhead_crosses_both_bars_at_the_same_speed(self):
+        """Which is the whole of what he was reading off the screen."""
+        song = self._two_tempos(3428.6, 2637.4, header=70)
+        row = lay_out(song, 100_000.0, HEAD)[0]
+        def speed(ms, span):
+            return (row.x_at(ms + span) - row.x_at(ms)) / span
+        slow = speed(100.0, 300.0)                 # inside the 70 BPM bar
+        fast = speed(3428.6 + 100.0, 300.0)        # inside the 91 BPM bar
+        # A sheet spaces by note VALUE, so the same written rhythm is the
+        # same pixels -- and at 91 BPM those pixels are crossed faster.
+        assert fast / slow == pytest.approx(3428.6 / 2637.4, rel=0.01)
+
+    def test_a_bar_that_cannot_say_falls_back_to_the_header(self):
+        from pickhero.ui.sheet import quarter_ms
+        bar = MeasureInfo(index=0, start_ms=0.0, end_ms=0.0)
+        assert quarter_ms(bar, 857.0) == 857.0
+
+    def test_a_six_eight_bar_is_read_as_the_music_in_it(self):
+        """6/8 and 3/4 are the same length of time and different music."""
+        from pickhero.ui.sheet import quarter_ms
+        three_four = MeasureInfo(index=0, start_ms=0.0, end_ms=1500.0,
+                                 beats=3, beat_type=4)
+        six_eight = MeasureInfo(index=0, start_ms=0.0, end_ms=1500.0,
+                                beats=6, beat_type=8)
+        assert quarter_ms(three_four, 1.0) == pytest.approx(500.0)
+        assert quarter_ms(six_eight, 1.0) == pytest.approx(500.0)
+        # Same here, which is right: six eighths ARE three crotchets. What a
+        # fixed "a quarter of the bar" would have given is 375 ms.
+        assert quarter_ms(six_eight, 1.0) != pytest.approx(375.0)
+
+
+class TestOneSpeedThroughOneBar:
+    """*"Hier ändert sich bspw. im Takt im Anhangsbild noch immer die
+    Geschwindigkeit des Balkens innerhalb einem Takt. Es müssten aber manche
+    Töne breiter sein. Niemand sagt, dass jeder Takt gleich viel Platz in der
+    Breite haben muss."*
+
+    Reading the tempo per bar stopped a note value changing width from one
+    bar to the next. It did nothing about the floor being applied gap by
+    gap, which equalises the notes it is meant to keep apart. Bar 38 of his
+    November Rain, at 78 BPM with a 50 px head, as it was drawn:
+
+        gap      385  192  192  385  385  385  192  192  385  385   ms
+        wanted    65   33   33   65   65   65   33   33   65   65   px
+        drawn     65   59   59   65   65   65   59   59   65   65   px
+
+    An eighth and a sixteenth 10 % apart for twice the duration, so the
+    playhead crossed the sixteenths 1.82x faster. Stretching the whole bar
+    instead keeps the ratios exact -- 118 against 59 -- and the bar grows
+    from 626 px to 944 px, which is the price he named.
+    """
+
+    # Bar 38, 4/4 at 78 BPM: eighth eighth-of-two-sixteenths, and so on.
+    BAR_MS = 3076.9
+    GAPS = (385.0, 192.0, 192.0, 385.0, 385.0, 385.0, 192.0, 192.0, 385.0)
+
+    def _bar(self, gaps=None, bar_ms=None, tempo=78):
+        gaps = self.GAPS if gaps is None else gaps
+        bar_ms = self.BAR_MS if bar_ms is None else bar_ms
+        offsets, at = [0.0], 0.0
+        for gap in gaps:
+            at += gap
+            offsets.append(at)
+        return _song([offsets], tempo=tempo, bar_ms=bar_ms)
+
+    def _widths_of(self, song, head=HEAD):
+        from pickhero.ui.sheet import _bar_anchors, _widths, quarter_ms
+        bar = song.measures[0]
+        fallback = 60_000.0 / song.metadata.tempo
+        per_ms = QUARTER_HEADS * head / quarter_ms(bar, fallback)
+        return _widths(_bar_anchors(bar, song.notes), per_ms,
+                       MIN_GAP_HEADS * head)
+
+    def test_a_sixteenth_is_half_an_eighth(self):
+        """The whole complaint, in one ratio. It was 1.10 before."""
+        widths = self._widths_of(self._bar())
+        eighths = [w for w, g in zip(widths, self.GAPS) if g > 300.0]
+        sixteenths = [w for w, g in zip(widths, self.GAPS) if g < 300.0]
+        assert min(eighths) == pytest.approx(max(eighths), rel=1e-6)
+        assert min(sixteenths) == pytest.approx(max(sixteenths), rel=1e-6)
+        assert eighths[0] / sixteenths[0] == pytest.approx(2.0, rel=0.01)
+
+    def test_the_playhead_runs_at_one_speed_through_it(self):
+        row = lay_out(self._bar(), 100_000.0, HEAD)[0]
+
+        def speed(ms, span=80.0):
+            return (row.x_at(ms + span) - row.x_at(ms)) / span
+
+        # Inside the first eighth, and inside the first sixteenth after it.
+        assert speed(100.0) == pytest.approx(speed(450.0), rel=0.02)
+
+    def test_the_bar_gets_wider_instead(self):
+        """Which is the half he granted: no bar owes the next one its width."""
+        from pickhero.ui.sheet import _bar_anchors, quarter_ms
+        head = 50.0
+        song = self._bar()
+        bar = song.measures[0]
+        per_ms = QUARTER_HEADS * head / quarter_ms(bar, 1.0)
+        anchors = _bar_anchors(bar, song.notes)
+        wanted = [(b - a) * per_ms for a, b in zip(anchors, anchors[1:])]
+        was = sum(max(w, MIN_GAP_HEADS * head) for w in wanted)
+        now = sum(self._widths_of(song, head))
+        assert was == pytest.approx(626.0, rel=0.02)     # what he saw
+        assert now == pytest.approx(944.0, rel=0.02)     # what it costs
+
+    def test_two_heads_still_never_touch(self):
+        head = 50.0
+        widths = self._widths_of(self._bar(), head)
+        assert min(widths) >= MIN_GAP_HEADS * head - 1e-6
+
+    def test_a_bar_of_one_value_costs_nothing(self):
+        """The control. Where every gap is the same, there is nothing to
+        part and the stretch must not widen the bar by a pixel."""
+        sixteenths = (192.0,) * 15
+        widths = self._widths_of(self._bar(sixteenths,
+                                           bar_ms=sum(sixteenths)))
+        assert len(widths) == 15
+        assert sum(widths) == pytest.approx(15 * MIN_GAP_HEADS * HEAD,
+                                            rel=1e-6)
+
+    def test_the_stretch_is_capped(self):
+        """A bar of crotchets with one thirty-second in it asks for 3.63x."""
+        from pickhero.ui.sheet import MAX_BAR_STRETCH
+        from pickhero.ui.sheet import _bar_anchors, quarter_ms
+        gaps = (769.0, 769.0, 96.0, 96.0, 769.0)
+        song = self._bar(gaps, bar_ms=sum(gaps))
+        bar = song.measures[0]
+        per_ms = QUARTER_HEADS * HEAD / quarter_ms(bar, 1.0)
+        anchors = _bar_anchors(bar, song.notes)
+        wanted = [(b - a) * per_ms for a, b in zip(anchors, anchors[1:])]
+        widths = self._widths_of(song)
+        # A thirty-second against a crotchet asks for 3.63x and gets 2.0,
+        # so the short gap is floored and the bar still varies in speed --
+        # which is honest: it cannot be drawn in proportion at this size.
+        assert widths[0] / wanted[0] == pytest.approx(MAX_BAR_STRETCH,
+                                                      rel=1e-6)
+        assert min(widths) >= MIN_GAP_HEADS * HEAD - 1e-6
+
+    def test_an_anchor_a_hair_away_does_not_blow_the_bar_up(self):
+        """Two onsets a fraction of a millisecond apart really occur, and
+        without the cap they ask for a stretch of ten to the thirteenth."""
+        gaps = (769.0, 0.0001, 769.0, 769.0)
+        widths = self._widths_of(self._bar(gaps, bar_ms=sum(gaps)))
+        assert sum(widths) < 20 * QUARTER_HEADS * HEAD
+        assert min(widths) >= MIN_GAP_HEADS * HEAD - 1e-6
+
+    def test_the_stretch_does_not_depend_on_the_head_size(self):
+        """Which is why +/- is still the lever for bars per row: the shape of
+        a bar is the same at every zoom, only its pixels change."""
+        shapes = []
+        for head in (29.0, 44.0, 58.0):
+            widths = self._widths_of(self._bar(), head)
+            shapes.append([w / widths[0] for w in widths])
+        for shape in shapes[1:]:
+            assert shape == pytest.approx(shapes[0], rel=1e-6)
+
+
+class TestAHeadIsAsWideAsTheMusicAllows:
+    """*"Nun ist ab und zu nur noch ein Takt in einer ganzen Zeile, obwohl
+    die Köpfe schmaler gemacht werden könnten und 2 Takte Platz hätten."*
+
+    With the gaps of a bar in exact proportion, a 4/4 bar costs
+    `16 x MIN_GAP_HEADS` heads the moment it holds ONE sixteenth -- 1095 px
+    at a 58 px head, so two of them do not fit a 1786 px line. The head is
+    the only lever left, and it does not have to be square: the vertical
+    room says how TALL it may be, the music how WIDE.
+    """
+
+    LINE = 1786.0
+    TALL = 58.0
+
+    def _bar(self, gaps, bar_ms=None, tempo=78, bars=4):
+        """`bars` copies of one rhythm, as a song."""
+        bar_ms = bar_ms if bar_ms is not None else sum(gaps)
+        return _song([[sum(gaps[:i]) for i in range(len(gaps) + 1)]] * bars,
+                     tempo=tempo, bar_ms=bar_ms)
+
+    def _sixteenths(self):
+        """A 4/4 bar of eighths with one pair of sixteenths in it."""
+        return self._bar((385.0, 192.0, 192.0, 385.0, 385.0, 385.0,
+                          192.0, 192.0, 385.0), bar_ms=3076.9)
+
+    def _quarters(self):
+        return self._bar((769.0, 769.0, 769.0), bar_ms=3076.0)
+
+    def test_a_dense_song_gets_a_narrower_head(self):
+        song = self._sixteenths()
+        wide = head_width_for(bar_units(song), self.LINE, self.TALL)
+        assert wide < self.TALL
+
+    def test_a_roomy_song_keeps_the_whole_head(self):
+        """The control: nothing narrows a song that already fits."""
+        song = self._quarters()
+        assert head_width_for(bar_units(song), self.LINE,
+                              self.TALL) == self.TALL
+
+    def test_two_bars_now_fit_where_one_did(self):
+        song = self._sixteenths()
+        square = lay_out(song, self.LINE, self.TALL)
+        wide = head_width_for(bar_units(song), self.LINE, self.TALL)
+        narrow = lay_out(song, self.LINE, wide)
+        assert all(r.last_bar == r.first_bar for r in square), "test is moot"
+        assert all(r.last_bar > r.first_bar for r in narrow)
+
+    def test_it_never_goes_below_the_floor_or_above_the_room(self):
+        from pickhero.ui.sheet import MIN_HEAD_PX
+        for line in (120.0, 400.0, 1786.0, 9000.0):
+            for tall in (24.0, 58.0):
+                wide = head_width_for(bar_units(self._sixteenths()),
+                                      line, tall)
+                assert MIN_HEAD_PX - 1e-6 <= wide <= tall + 1e-6
+
+    def test_a_song_with_no_bars_asks_for_nothing(self):
+        assert head_width_for([], self.LINE, self.TALL) == self.TALL
+
+    def test_the_gaps_still_clear_the_narrowed_head(self):
+        """Narrower heads need a narrower floor, or they overlap."""
+        song = self._sixteenths()
+        wide = head_width_for(bar_units(song), self.LINE, self.TALL)
+        for row in lay_out(song, self.LINE, wide):
+            per_string = {}
+            for placed in row.notes:
+                per_string.setdefault(placed.note.string, []).append(placed.x)
+            for xs in per_string.values():
+                xs.sort()
+                for a, b in zip(xs, xs[1:]):
+                    assert b - a >= wide, f"{b - a:.1f} px for a {wide:.1f} head"
+
+    def test_the_bar_is_laid_out_in_proportion_at_either_width(self):
+        """The shape of a bar is the head's business only in pixels -- which
+        is what keeps the one speed through a bar that this was built for."""
+        song = self._sixteenths()
+        wide = head_width_for(bar_units(song), self.LINE, self.TALL)
+        a = lay_out(song, 100_000.0, self.TALL)[0]
+        b = lay_out(song, 100_000.0, wide)[0]
+        shape = lambda r: [(x - r.xs[0]) / (r.xs[-1] - r.xs[0]) for x in r.xs]
+        assert shape(a) == pytest.approx(shape(b), rel=1e-6)
+
+    def test_bar_units_are_the_layout_at_one_pixel(self):
+        """Every width in `lay_out` is linear in the head, which is the whole
+        reason the width can be chosen by arithmetic instead of a search.
+
+        Laid out at exactly the width it asks for, so the row is neither
+        stretched nor squeezed and the pixels on screen ARE the answer.
+        """
+        song = self._bar((385.0, 192.0, 192.0, 385.0, 385.0, 385.0,
+                          192.0, 192.0, 385.0), bar_ms=3076.9, bars=1)
+        unit = bar_units(song)[0]
+        for head in (23.0, 37.0, 58.0):
+            row = lay_out(song, unit * head, head)[0]
+            assert row.xs[-1] - row.xs[0] == pytest.approx(unit * head,
+                                                           rel=1e-6)

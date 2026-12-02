@@ -27,11 +27,14 @@ from typing import Callable
 
 import pygame
 
+from pickhero.audio import output as audio_output
+from pickhero.audio import timestretch
 from pickhero.audio.input import list_audio_devices
 from pickhero.config import (MAX_GATE_DB, MAX_LATENCY_OFFSET_MS,
                              MIN_GATE_DB, Config)
 from pickhero.ui.scrolling import (MAX_BACKING_OFFSET_MS, SYNC_SOURCE_WORDS,
                                    VIEWS, VIEW_NAMES)
+from pickhero.ui import clickable
 from pickhero.ui.colors import cycle_theme, get_theme
 
 VISIBLE_ROWS = 14
@@ -41,6 +44,17 @@ VISIBLE_ROWS = 14
 # and look like a detection fault.
 STRING_ORDER = [5, 4, 3, 2, 1, 0]
 STRING_NAMES = {5: "E", 4: "A", 3: "D", 2: "G", 1: "B", 0: "e"}
+
+
+def chord_view_level(value) -> int:
+    """The stored chord setting as a rung of the ladder (see `scrolling`)."""
+    from pickhero.ui.scrolling import chord_level
+    return chord_level(value)
+
+
+def _chord_view_text(c) -> str:
+    from pickhero.ui.scrolling import CHORD_LEVEL_NAMES
+    return CHORD_LEVEL_NAMES[chord_view_level(c.chord_view)]
 
 
 def _get_font(name: str, size: int) -> pygame.font.Font:
@@ -74,6 +88,10 @@ class SettingsMenuScreen:
     """The settings list. Owns no state of its own beyond the cursor."""
 
     def __init__(self, config: Config, song_key: str = ""):
+        #: Where the hint line's underlined keys landed. Rebuilt by the
+        #: drawing and read by the App, so a click cannot land on the
+        #: neighbour of the word under the pointer.
+        self._links = clickable.Links()
         self._config = config
         # Which song is open, if one is. Two of these rows belong to a SONG
         # rather than to the app -- the sync source is the whole point of the
@@ -105,6 +123,21 @@ class SettingsMenuScreen:
                 pass
             return f"device #{index}"
 
+        def audio_output_name() -> str:
+            """The output that is set, and whether it actually opened.
+
+            The fall-back belongs HERE rather than in a note after the
+            keypress: a note expires and this row is recomputed every frame,
+            so it cannot outlive its situation -- and "Focusrite" on a row
+            while the laptop speakers are playing is the one thing this row
+            exists to stop.
+            """
+            name = c.audio.output_device
+            refused = audio_output.fallback_reason()
+            if refused and refused == name:
+                return f"{name} — would not open, using system default"
+            return name or "system default"
+
         def cycle_sync_source(step: int) -> None:
             order = list(c.SYNC_SOURCES)
             here = order.index(c.sync_source_for(self._song_key))
@@ -115,17 +148,51 @@ class SettingsMenuScreen:
             here = VIEWS.index(c.default_view) if c.default_view in VIEWS else 0
             c.default_view = VIEWS[(here + step) % len(VIEWS)]
 
-        def toggle_chord_view() -> None:
-            c.chord_view = not c.chord_view
+        def cycle_stretch_engine(step: int) -> None:
+            order = list(timestretch.ENGINES)
+            here = (order.index(c.stretch_engine)
+                    if c.stretch_engine in order else 0)
+            for _ in range(len(order)):
+                here = (here + step) % len(order)
+                if not timestretch.available(order[here]):
+                    c.stretch_engine = order[here]
+                    return
+
+        def stretch_engine_text() -> str:
+            """What is set, and whether it can actually build.
+
+            The same rule as the audio output row above: the fall-back
+            belongs HERE rather than in a note after the keypress, because a
+            row saying "signalsmith" while WSOLA is doing the work is the one
+            thing this screen exists to stop.
+            """
+            why = timestretch.available(c.stretch_engine)
+            if why:
+                return f"{c.stretch_engine} — {why}"
+            return c.stretch_engine
+
+        def cycle_chord_view(step: int) -> None:
+            # The same ladder Shift+C walks, read through the same helper:
+            # the row and the key showing different states is how a settings
+            # screen comes to lie about what is set.
+            from pickhero.ui.scrolling import CHORD_CARDS, chord_level
+            here = chord_level(c.chord_view)
+            c.chord_view = (here + step) % (CHORD_CARDS + 1)
 
         def toggle_auto_gate() -> None:
             c.audio.auto_gate = not c.audio.auto_gate
+            # This row is the DURABLE switch -- X and C in the song only
+            # stand the automatic down for that song. So an off set here is
+            # a decision, and must survive the repair in Config.load that
+            # undoes the one a keypress used to write.
+            c.audio.auto_gate_repaired = True
 
         def adjust_gate(step: int) -> None:
-            # Setting it by hand is a decision, the same as pressing X in the
-            # song: an automatic that silently undoes it the next time a song
-            # starts is worse than one that was never offered.
+            # Setting it by hand is a decision, and unlike X in the song it
+            # is a durable one: this is the screen whose whole job is saying
+            # what things are set to, so a value chosen here stays chosen.
             c.audio.auto_gate = False
+            c.audio.auto_gate_repaired = True
             c.audio.noise_gate_db = max(MIN_GATE_DB, min(
                 MAX_GATE_DB, c.audio.noise_gate_db + step))
 
@@ -138,6 +205,14 @@ class SettingsMenuScreen:
                 -MAX_LATENCY_OFFSET_MS,
                 min(MAX_LATENCY_OFFSET_MS,
                     c.audio_latency_offset_ms + step * 10))
+
+        def adjust_input_latency(step: int) -> None:
+            # Two positions, so either key flips it. A number of
+            # milliseconds is what PortAudio takes and is not what anybody
+            # holding a guitar can judge; "low" and "high" are the two
+            # answers the device really has.
+            c.audio.input_latency = (
+                "high" if c.audio.input_latency == "low" else "low")
 
         def adjust_fret(step: int) -> None:
             c.max_fret = max(1, min(24, c.max_fret + step))
@@ -190,6 +265,14 @@ class SettingsMenuScreen:
                     note="Which interface the guitar comes in on. ENTER to "
                          "choose.",
                     is_default=lambda: c.audio.device_index is None),
+            Setting("output", "Audio output", audio_output_name,
+                    opens="output",
+                    note="Where the backing track and the metronome are "
+                         "played. ENTER to choose — the system default "
+                         "follows whatever your computer is set to, which "
+                         "is not always the interface you are listening "
+                         "through.",
+                    is_default=lambda: not c.audio.output_device),
             Setting("calibrate", "Guitar calibration",
                     lambda: "done" if c.calibration else "not done",
                     opens="calibration",
@@ -216,13 +299,27 @@ class SettingsMenuScreen:
             # A key of its own: "chords" was already taken by the chord
             # SCORING row further down, and two rows sharing one key is a
             # lookup that silently returns the wrong setting.
-            Setting("chord_view", "Chord view (Shift+C)",
-                    lambda: "on" if c.chord_view else "off",
-                    lambda step: toggle_chord_view(),
-                    note="Draws each chord as one block with its name, and "
-                         "the grip you are on beside the one coming next. "
-                         "Shift+C in the song.",
-                    is_default=lambda: c.chord_view == default.chord_view),
+            Setting("stretch_engine", "Stretch engine (Shift+X)",
+                    stretch_engine_text,
+                    cycle_stretch_engine,
+                    note="Which engine builds the slowed-down copy of a "
+                         "recording. Measured, neither holds pitch or time "
+                         "better than the measurement itself can tell, and "
+                         "wsola builds 1.6x faster -- so this is for your "
+                         "ears: the two smear differently. Nothing changes "
+                         "at full speed and the written tuning, where no "
+                         "copy is built at all.",
+                    is_default=lambda: (c.stretch_engine
+                                        == default.stretch_engine)),
+            Setting("chord_view", "Chords (Shift+C)",
+                    lambda: _chord_view_text(c),
+                    cycle_chord_view,
+                    note="Grips and blocks, the blocks alone, or neither. "
+                         "The block tints the notes of one chord and names "
+                         "it; the grips are the two diagrams top left.",
+                    is_default=lambda: (chord_view_level(c.chord_view)
+                                        == chord_view_level(
+                                            default.chord_view))),
             Setting("view", "View (Shift+T)",
                     lambda: VIEW_NAMES.get(c.default_view, c.default_view),
                     cycle_view,
@@ -238,10 +335,22 @@ class SettingsMenuScreen:
                     is_default=lambda: c.timing_window_ms == default.timing_window_ms),
             Setting("latency", "Timing offset",
                     lambda: f"{c.audio_latency_offset_ms:+.0f} ms", adjust_latency,
-                    note="Shifts every strike against the notes. K measures "
-                         "this for you while playing — set by hand only if "
-                         "you know why.",
+                    opens="latency",
+                    note="Shifts every strike against the notes. ENTER plays "
+                         "a click and measures it from how you play along; "
+                         "K does the same inside a song. Left/right sets it "
+                         "by hand.",
                     is_default=lambda: c.audio_latency_offset_ms == 0.0),
+            Setting("inlatency", "Input buffer",
+                    lambda: str(c.audio.input_latency),
+                    adjust_input_latency,
+                    note="How much audio the interface hands over at once. "
+                         "Low is less delay between playing a note and the "
+                         "app hearing it; high is safer on a slow machine — "
+                         "if dropped_buffers ever climbs in the run log, "
+                         "this is the row. Takes effect at the next song.",
+                    is_default=lambda: (c.audio.input_latency
+                                        == default.audio.input_latency)),
             Setting("fret", "Fret limit", lambda: f"up to fret {c.max_fret}",
                     adjust_fret,
                     note="Notes above this fret are dropped from the song. "
@@ -406,6 +515,8 @@ class SettingsMenuScreen:
             self._config.timing_window_ms = default.timing_window_ms
         elif row.key == "latency":
             self._config.audio_latency_offset_ms = 0.0
+        elif row.key == "inlatency":
+            self._config.audio.input_latency = default.audio.input_latency
         elif row.key == "fret":
             self._config.max_fret = default.max_fret
         elif row.key == "strings":
@@ -444,7 +555,13 @@ class SettingsMenuScreen:
 
     # -- drawing --
 
+    @property
+    def links(self) -> clickable.Links:
+        """Where the hint line's underlined keys landed, for the App to ask."""
+        return self._links
+
     def render(self, surface: pygame.Surface) -> None:
+        self._links.clear()
         t = get_theme()
         surface.fill(t.menu_bg)
         width, height = surface.get_size()
@@ -503,6 +620,5 @@ class SettingsMenuScreen:
 
         hint = ("UP/DOWN: choose  |  LEFT/RIGHT: change  |  ENTER: open  |  "
                 "R: back to standard  |  ESC: done (saved as you go)")
-        hint_surf = hint_font.render(hint, True, t.hud_text)
-        surface.blit(hint_surf,
-                     (width // 2 - hint_surf.get_width() // 2, height - 34))
+        clickable.blit_centred(surface, hint_font, hint, height - 34,
+                               width, t.hud_text, self._links)

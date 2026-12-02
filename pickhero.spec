@@ -39,14 +39,6 @@ if os.path.exists(os.path.join("pickhero", "_build_stamp.txt")):
 # it is resvg rather than cairosvg because cairosvg needs a cairo the Windows
 # build has not got. It is one self-contained extension with no data files.
 
-# ffmpeg, fetched by build.bat into tools/. yt-dlp downloads what YouTube
-# serves -- m4a or webm -- and SDL_mixer decodes neither, so without this in
-# the bundle the audio lands on disk and silently will not play. Bundled
-# rather than looked for on the machine: the whole point of the .exe is that
-# the second laptop needs nothing installed on it.
-for _ffmpeg in glob.glob(os.path.join("tools", "ffmpeg*")):
-    binaries.append((_ffmpeg, "."))
-
 # ── Native binaries / C extensions ──────────────────────────────────────────
 # aubio  — C pitch/onset detection library
 # pygame — SDL2 + mixer + image + font shared libraries
@@ -62,6 +54,18 @@ binaries += collect_dynamic_libs("numpy")
 binaries += collect_dynamic_libs("verovio")
 binaries += collect_dynamic_libs("resvg_py")
 
+# ffmpeg, IF somebody put one in tools/ on purpose. Nothing fetches it any
+# more: an ffmpeg.exe is 37 MB of this bundle -- it took the EXE from 43 to
+# 80 MB the one week a build did fetch it -- and it serves one feature that
+# does not currently work, since YouTube's bot check killed the audio half
+# of the download and the recording is picked by hand. The app finds an
+# ffmpeg.exe dropped BESIDE MySician.exe with no rebuild at all
+# (`youtube._search_folders`), which is what the download screen already
+# tells the player to do. `python tools/fetch_ffmpeg.py` before PyInstaller
+# is the deliberate way to have one in here.
+for _ffmpeg in glob.glob(os.path.join("tools", "ffmpeg*")):
+    binaries.append((_ffmpeg, "."))
+
 # ── VC++ Runtime ────────────────────────────────────────────────────────────
 # Bundle the Visual C++ runtime so the exe works on machines without it.
 # Python ships these DLLs in its install directory.
@@ -69,6 +73,29 @@ _python_dir = os.path.dirname(sys.executable)
 for _pattern in ("vcruntime*.dll", "msvcp*.dll"):
     for _dll in glob.glob(os.path.join(_python_dir, _pattern)):
         binaries.append((_dll, "."))
+
+# ── Deliberately NOT bundled ────────────────────────────────────────────────
+# Third-party packages reached only from inside a function AND left out on
+# purpose. `tests/test_spec.py` requires every such package to be in one of
+# the two lists, so leaving one out is a decision that has to be written
+# down rather than an omission -- which is how ffmpeg came to be missing
+# from a build that passed, and how the beat tracker nearly did.
+#
+# The app has to work without each of these: an optional dependency may
+# never become a hard one. Each names what is missing when it is absent.
+NOT_BUNDLED = [
+    # The Signalsmith time-stretch engine. Measured against the app's own
+    # WSOLA with `tools/check_timestretch.py --engine both`, nothing
+    # separates them on pitch, time or length by more than the measurement's
+    # own precision, and WSOLA builds 1.6x faster -- so which one is
+    # preferable is a question for ears, and until that has been answered on
+    # a real pair of speakers the .exe ships with the engine this project
+    # measured and shipped for a year. It is in
+    # requirements.txt, so a checkout has it and both of the player's
+    # laptops can A/B it with Shift+X; an .exe without it says so in one
+    # sentence and stays on WSOLA.
+    "python_stretch",
+]
 
 # ── Analysis ────────────────────────────────────────────────────────────────
 a = Analysis(
@@ -96,6 +123,25 @@ a = Analysis(
         # static import graph reaches it.
         "verovio",
         "resvg_py",
+        # The downbeat tracker behind the per-bar sync map. Its own imports
+        # are lazy too (`madmom_infer.features.downbeats` is reached inside
+        # `track`), so the submodules are named as well -- and unlike ffmpeg
+        # there is nothing a player can drop beside the .exe to repair a
+        # build that shipped without it.
+        "madmom_infer",
+        "madmom_infer.models",
+        "madmom_infer.features.downbeats",
+        # The three scipy subpackages it really reaches, read off its own
+        # source rather than guessed -- the first version of this named
+        # `scipy.signal`, which it does not use at all. `scipy.ndimage` is
+        # in the spectrogram, `scipy.fft` in the STFT and `scipy.special`
+        # in the network's sigmoid.
+        "scipy.ndimage",
+        "scipy.fft",
+        "scipy.special",
+        "pickhero.played",
+        "pickhero.audio.take",
+        "pickhero.audio.softsynth",
         "pickhero.ui.tab_view",
         "pickhero.tabs.musicxml",
         # Imported inside the functions that use them, so nothing in the
@@ -108,6 +154,21 @@ a = Analysis(
         "pickhero.ui.clipboard",
         "pickhero.tabs.sidecar",
         "pickhero.tabs.remove",
+        # The rest of the lazily-imported half, found by reading the tree
+        # rather than by remembering: tests/test_spec.py fails when a
+        # pickhero module that is only ever imported inside a function is
+        # not named here.
+        "pickhero.audio.autosync",
+        "pickhero.audio.barsync",
+        "pickhero.audio.downbeats",
+        "pickhero.build_info",
+        "pickhero.recommendations",
+        "pickhero.run_log",
+        "pickhero.tabs.merge",
+        "pickhero.tabs.simplify",
+        "pickhero.tabs.youtube",
+        "pickhero.ui.chord_view",
+        "pickhero.ui.macos",
     ],
     hookspath=[],
     hooksconfig={},

@@ -367,10 +367,14 @@ class TestFretboardLayout:
 
     def test_band_is_centred_between_the_margins(self):
         from pickhero.ui.scrolling import LANE_BOTTOM_MARGIN, LANE_TOP_MARGIN
+        from pickhero.ui.strip import STRIP_BAND
         screen = PlayingScreen(_make_timeline(tempo=120))
         layout = screen._layout(self._MockSurface(1280, 720))
         gap_above = layout.lane_top - LANE_TOP_MARGIN
-        gap_below = (720 - LANE_BOTTOM_MARGIN) - (layout.lane_top + 6 * layout.lane_height)
+        # The strip along the bottom takes a constant band out of the window
+        # before the board is centred in what is left.
+        gap_below = ((720 - LANE_BOTTOM_MARGIN - STRIP_BAND)
+                     - (layout.lane_top + 6 * layout.lane_height))
         assert gap_above == pytest.approx(gap_below, abs=1.0)
 
     def test_band_still_scales_with_window_size(self):
@@ -460,9 +464,23 @@ class TestSteppingThroughPlayableTunings:
         up = screen.handle_event(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_r, mod=0))
         assert up == ("transpose", 1)
+        # Coming off the key is what makes the next press count, the same as
+        # every other stepping key: a second KEYDOWN inside one frame is a
+        # repeat, and R is the most expensive step in the app.
+        screen.handle_event(pygame.event.Event(pygame.KEYUP, key=pygame.K_r))
         down = screen.handle_event(pygame.event.Event(
             pygame.KEYDOWN, key=pygame.K_r, mod=pygame.KMOD_SHIFT))
         assert down == ("transpose", -1)
+
+    def test_a_held_r_steps_once_and_not_through_the_whole_list(self):
+        """*"Es springt mit Sh+R und R von ganz vorne nach ganz hinten, wenn
+        ich so kurz tippe wie moeglich."* Key repeat is 40 ms and a stalled
+        frame drains the whole burst in one go -- which on this key reloads
+        the song and rebuilds the stretched recording for every step."""
+        screen = self._screen("Drop C")
+        answers = [screen.handle_event(pygame.event.Event(
+            pygame.KEYDOWN, key=pygame.K_r, mod=0)) for _ in range(12)]
+        assert [a for a in answers if a is not None] == [("transpose", 1)]
 
     def test_the_hud_names_both_tunings(self):
         """The fret numbers on screen belong to the WRITTEN song; without
@@ -1326,17 +1344,17 @@ class TestEveryKeyIsWrittenDownSomewhere:
     LABELS = {
         "SPACE": "SPACE", "ESCAPE": "ESC", "LEFT": "LEFT", "RIGHT": "RIGHT",
         "HOME": "HOME", "PAGEDOWN": "PgDn", "PAGEUP": "PgUp", "TAB": "TAB",
-        "a": "A: audio", "b": "B: MIDI backing", "c": "X/C",
+        "a": "A: audio", "b": "B: your own part", "c": "X/C",
         "d": "D: save a full run log", "e": "E: skip a long rest",
         "f": "F: fret limit", "g": "G: hit window", "h": "H: this help",
         "i": "I/O", "j": "J: per-string", "k": "K: measure",
         "l": "L: loop the weakest", "m": "N/M", "n": "N/M",
-        "o": "I/O", "p": "P: loop on/off",
+        "o": "I/O", "p": "P: loop", "q": "Q: the easier reading",
         "r": "R / Shift+R", "s": "S opens the sync panel",
         "t": "T: theme", "u": "U: recorded backing", "v": "V: chord scoring",
         "w": "W: wait mode", "x": "X/C", "y": "Y: timing report",
         "z": "Z: vsync",
-        "COMMA": ",/.", "PERIOD": ",/.",
+        "COMMA": ",/.", "PERIOD": ",/.", "SLASH": "/: search it",
         "PLUS": "+/-", "EQUALS": "+/-", "MINUS": "+/-",
         "KP_PLUS": "+/-", "KP_MINUS": "+/-",
         "F1": "F1-F6", "F2": "F1-F6", "F3": "F1-F6",
@@ -1367,7 +1385,7 @@ class TestEveryKeyIsWrittenDownSomewhere:
         screen = PlayingScreen(_make_timeline())
         assert screen._midi_player is None
         text = self._help_text(screen)
-        assert "B: MIDI backing" in text and "W: wait mode" in text
+        assert "B: your own part" in text and "W: wait mode" in text
 
 
 class TestTheFooterIsTheTwelveWorthWatching:
@@ -1385,11 +1403,23 @@ class TestTheFooterIsTheTwelveWorthWatching:
         screen = PlayingScreen(_make_timeline())
         assert 10 <= len(screen.footer_segments()) <= 13
 
+    def test_a_setting_at_rest_does_not_take_a_slot(self):
+        """The cap is the feature. An entry that would say "off" on every
+        song ever played is the wallpaper this footer was cut down to
+        remove -- so the easier reading appears only while it is ON, which
+        is the one state nothing else on screen says."""
+        screen = PlayingScreen(_make_timeline())
+        at_rest = len(screen.footer_segments())
+        assert not any("Simple" in text for text, _ in screen.footer_segments())
+        screen.set_simplify(True, (867, 2561))
+        assert any("Simple" in text for text, _ in screen.footer_segments())
+        assert len(screen.footer_segments()) == at_rest + 1
+
     def test_every_entry_the_player_asked_for_is_there(self):
         screen = PlayingScreen(_make_timeline())
         joined = "  ".join(self._texts(screen))
-        for wanted in ("SPACE", "PgDn/PgUp: Tempo", "A: Audio", "B: Backing",
-                       "Shift+B: My Backing", "+/- Size", "G: ",
+        for wanted in ("SPACE", "PgDn/PgUp: Tempo", "A: Audio", "B: My Part",
+                       "Shift+B: Band", "+/- Size", "G: ",
                        "Shift+C: Chords", "Shift+T: View", "E: Skip",
                        "H: help"):
             assert wanted in joined, f"{wanted} is not in the footer"
@@ -1750,7 +1780,14 @@ class TestAudioClockAnchor:
         return screen
 
     def _song_position(self, screen, strike_ms):
-        """Where the app decides a strike stamped at strike_ms happened."""
+        """Where the app decides a strike stamped at strike_ms happened.
+
+        The anchor is asked for at the change and TAKEN on the next frame,
+        where both clocks describe the present -- so the frame is part of
+        what is being tested, and asking before one has run would be asking
+        about a value the app never uses.
+        """
+        screen._apply_audio_anchor()
         return strike_ms * screen._tempo_factor + screen._matcher.audio_offset_ms
 
     def test_a_strike_keeps_its_place_across_a_speed_change(self):
@@ -2013,6 +2050,9 @@ class TestPausingIsNotStoppingEverything:
         assert mp3.stopped == 0
 
     def test_resuming_lifts_the_hold_rather_than_seeking_again(self):
+        """Holds only because there is nothing to rewind into: this song has
+        one note, so the pause rewind stands down and the resume is the plain
+        one. A rewind HAS to seek -- see test_pause_rewind.py."""
         mp3 = self._FakeMp3()
         screen = self._screen(mp3)
         screen.toggle_play()
@@ -2079,6 +2119,7 @@ class TestPausingIsNotStoppingEverything:
         screen._matcher = NoteMatcher(_make_timeline())
         screen.toggle_play()                 # play
         assert starts == []
+        screen._apply_audio_anchor()         # what the next frame does
         assert screen._audio_anchor_ms == pytest.approx(4000.0)
 
     def test_a_closed_device_is_still_opened(self):
@@ -2867,6 +2908,7 @@ class TestTheAdviceCannotContradictItself:
         # No room measured: this class is about the gate keys, and a room
         # the input cannot hear past is a different rule.
         screen._room_samples = []
+        screen._room_quiet_db = None
         screen._level_samples = []
         return screen._level_advice()
 
@@ -3050,7 +3092,22 @@ class TestTheAutomaticGate:
         screen.handle_event(
             pygame.event.Event(pygame.KEYDOWN, key=pygame.K_x, mod=0))
         assert not screen._auto_gate
-        assert not screen._config.audio.auto_gate
+
+    def test_pressing_a_key_does_not_switch_it_off_for_every_other_song(self):
+        """Inverted deliberately: this asserted the fault.
+
+        X and C used to write `auto_gate = False` into the settings file, so
+        one press -- on advice the app itself kept repeating, before
+        `gate_band` was fixed -- turned the feature off across every song
+        from then on, with four characters in brackets in the HUD as the only
+        tell. The player's gate then sat 15 dB above where the room puts it
+        and threw away 24 % of his audio. The durable off switch is the
+        settings screen, because that is a row which SAYS what it is set to.
+        """
+        screen = self._screen()
+        screen.handle_event(
+            pygame.event.Event(pygame.KEYDOWN, key=pygame.K_x, mod=0))
+        assert screen._config.audio.auto_gate
 
     def test_the_room_is_heard_before_the_first_note(self):
         """The input used to be opened when the count-in ENDED, so there was
@@ -3278,6 +3335,7 @@ class TestSeekingDoesNotReopenTheDevice:
         """Leaving the device alone must not mean leaving the clock wrong."""
         screen = self._screen()
         screen.seek(12000.0)
+        screen._apply_audio_anchor()         # what the next frame does
         # A strike stamped at the capture's current position must read as the
         # song position the player can see.
         adjusted = 20_000.0 * screen._tempo_factor + screen._matcher.audio_offset_ms
@@ -3976,12 +4034,20 @@ class TestSkippingALongRest:
         def get_size(self):
             return self._size
 
+    #: 4/4 at 120 BPM. Real bars, not one measure spanning the song: the
+    #: lead-in E lands on is a BAR LINE now, so a fixture with a single bar
+    #: would have no bar line to land on and would be testing nothing.
+    BAR_MS = 2_000.0
+
     def _screen(self, notes, duration_pad_ms=0.0):
         from pickhero.ui.scrolling import PlayingScreen
         end = max(n.end_ms for n in notes) + duration_pad_ms
+        bars = int(end // self.BAR_MS) + 1
         song = Timeline(
             notes, SongMetadata(title="t", tempo=120),
-            measures=[MeasureInfo(index=0, start_ms=0.0, end_ms=end)])
+            measures=[MeasureInfo(index=i, start_ms=i * self.BAR_MS,
+                                  end_ms=(i + 1) * self.BAR_MS)
+                      for i in range(bars)])
         screen = PlayingScreen(song, config=Config())
         layout = screen._layout(self._MockSurface(1280, 720))
         screen._last_layout = layout
@@ -4023,12 +4089,14 @@ class TestSkippingALongRest:
         screen = self._screen(notes, duration_pad_ms=60_000.0)
         assert screen._rests == []
 
-    def test_the_key_lands_a_lead_in_before_the_next_note(self):
-        from pickhero.ui.scrolling import GAP_LEAD_IN_MS
+    def test_the_key_lands_on_the_bar_line_before_the_next_note(self):
+        """*"Beim Vorspringen mit e -> Gehe bis auf einen Takt zum naechsten
+        Ton."* The bar LINE, not a number of seconds: a point the player can
+        count from. The note sits in bar 10, so bar 9 is where E lands."""
         screen = self._with_a_rest()
         screen._playback_ms = 2_000.0
         screen._skip_rest()
-        assert screen._playback_ms == pytest.approx(21_000.0 - GAP_LEAD_IN_MS)
+        assert screen._playback_ms == pytest.approx(9 * self.BAR_MS)
 
     def test_it_never_jumps_backwards(self):
         screen = self._with_a_rest()
@@ -4053,40 +4121,196 @@ class TestSkippingALongRest:
         assert screen._playback_ms == pytest.approx(2_000.0)
         assert "Loop" in screen._status_note_text()
 
-    def test_the_hud_speaks_only_inside_the_rest(self):
+    def test_the_offer_stands_only_inside_the_rest(self):
         screen = self._with_a_rest()
         screen._playback_ms = 500.0
-        assert screen._rest_hud_text() is None
+        assert screen._skip_offer() is None
         screen._playback_ms = 5_000.0
-        assert "E" in (screen._rest_hud_text() or "")
+        assert screen._skip_offer()[0] == "rest"
 
     def test_the_hud_goes_quiet_once_the_next_note_is_near(self):
         """Inside the lead-in there is nothing left worth skipping."""
         screen = self._with_a_rest()
         screen._playback_ms = 20_000.0
-        assert screen._rest_hud_text() is None
+        assert screen._skip_offer() is None
 
-    def test_the_outro_is_announced_even_though_it_cannot_be_skipped(self):
+    def test_the_outro_is_offered_as_the_end(self):
         notes = [self._note(0.0), self._note(500.0)]
         screen = self._screen(notes, duration_pad_ms=60_000.0)
         screen._playback_ms = 10_000.0
-        assert "Nothing left to play" in (screen._rest_hud_text() or "")
+        assert screen._skip_offer()[0] == "end"
 
     def test_the_key_is_in_the_footer(self):
         screen = self._with_a_rest()
-        assert any(text.startswith("E: Skip")
+        assert any(text.startswith("E: ")
                    for text, _ in screen.footer_segments())
+
+    def test_the_footer_carries_how_much_there_is_to_skip(self):
+        """Every other entry in that footer carries the state of the thing
+        it names; this one said "E: Skip" whether a rest was there or not,
+        so a rest was one colour change among twelve.
+
+        No dash in the quiet state: the key may still have a rest ahead of
+        here, and a dash is the positive claim `U: MP3 —` makes.
+        """
+        screen = self._with_a_rest()
+        screen._playback_ms = 0.0
+        assert self._skip_entry(screen)[0] == "E: Skip"
+        screen._playback_ms = screen._rests[0][0] + 500.0
+        text, colour = self._skip_entry(screen)
+        left = (screen._rests[0][1] - screen._playback_ms) / 1000.0
+        assert text == f"E: Skip {left:.0f} s"
+        assert colour != self._skip_entry_colour_at(screen, 0.0)
 
     def test_and_it_lights_up_while_there_is_a_rest_to_skip(self):
         """Sitting in a hole with nothing to play looks exactly like a
         picture that has stopped. The line that used to say so is gone with
         the rest of the left column, so the KEY says it instead."""
         screen = self._with_a_rest()
-        screen._playback_ms = 0.0
-        quiet = dict(screen.footer_segments())["E: Skip"]
+        quiet = self._skip_entry_colour_at(screen, 0.0)
         screen._playback_ms = screen._rests[0][0] + 500.0
-        assert screen._rest_hud_text()
-        assert dict(screen.footer_segments())["E: Skip"] != quiet
+        assert screen._skip_offer()
+        assert self._skip_entry(screen)[1] != quiet
+
+    @staticmethod
+    def _skip_entry(screen):
+        for text, colour in screen.footer_segments():
+            if text.startswith("E: "):
+                return text, colour
+        raise AssertionError("no E entry in the footer")
+
+    def _skip_entry_colour_at(self, screen, ms):
+        was, screen._playback_ms = screen._playback_ms, ms
+        try:
+            return self._skip_entry(screen)[1]
+        finally:
+            screen._playback_ms = was
+
+    def test_a_note_mid_bar_still_gets_a_whole_bar_in_front_of_it(self):
+        """Between one and two bars, which is the price of landing on a line
+        you can count from rather than mid-bar at a tidy number of seconds."""
+        notes = [self._note(0.0), self._note(500.0), self._note(21_500.0)]
+        screen = self._screen(notes)
+        screen._playback_ms = 2_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(9 * self.BAR_MS)
+
+    def _slow(self, notes):
+        """48 BPM in 4/4 -- a bar is 5 s, where the old constant was 3."""
+        from pickhero.ui.scrolling import PlayingScreen
+        end = max(n.end_ms for n in notes)
+        bars = int(end // 5_000.0) + 1
+        song = Timeline(
+            notes, SongMetadata(title="t", tempo=48),
+            measures=[MeasureInfo(index=i, start_ms=i * 5_000.0,
+                                  end_ms=(i + 1) * 5_000.0)
+                      for i in range(bars)])
+        screen = PlayingScreen(song, config=Config())
+        screen._audio_enabled = False
+        layout = screen._layout(self._MockSurface(1280, 720))
+        screen._last_layout = layout
+        screen._recompute_scroll_speed(layout)
+        return screen
+
+    def test_a_slow_bar_gives_more_lead_in_than_the_old_three_seconds(self):
+        """The lead-in follows the tempo now, which is the whole point of
+        counting it in bars."""
+        from pickhero.ui.scrolling import GAP_LEAD_IN_MS
+        screen = self._slow([self._note(0.0), self._note(22_000.0)])
+        screen._playback_ms = 2_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(15_000.0)
+        assert screen._playback_ms < 22_000.0 - GAP_LEAD_IN_MS
+
+    def test_the_rest_ahead_test_moved_with_the_lead_in(self):
+        """Or E jumps BACKWARDS: at 16 s the old rule still offered a jump to
+        19 s, and the new landing point is 15."""
+        screen = self._slow([self._note(0.0), self._note(22_000.0)])
+        screen._playback_ms = 16_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(16_000.0)
+        assert "rest" in (screen._status_note_text() or "").lower()
+
+    def _at_bar(self, bar_ms, notes):
+        """A song whose bars are `bar_ms` long, with the rest list built."""
+        from pickhero.ui.scrolling import PlayingScreen
+        end = max(n.end_ms for n in notes)
+        bars = int(end // bar_ms) + 2
+        song = Timeline(
+            notes, SongMetadata(title="t", tempo=120),
+            measures=[MeasureInfo(index=i, start_ms=i * bar_ms,
+                                  end_ms=(i + 1) * bar_ms)
+                      for i in range(bars)])
+        screen = PlayingScreen(song, config=Config())
+        screen._audio_enabled = False
+        layout = screen._layout(self._MockSurface(1280, 720))
+        screen._last_layout = layout
+        screen._recompute_scroll_speed(layout)
+        return screen
+
+    def test_a_fast_bar_gets_a_second_bar_line(self):
+        """*"Ja, mach den zweiten Taktstrich bei unter 3 s"* -- a bar at
+        130 BPM is 1.8 s, which is less time to reach the fret than the 3 s
+        this rule replaced. Measured on his own songs: every lead-in now
+        clears 3 s, and the two slow ones do not move at all."""
+        from pickhero.ui.scrolling import GAP_LEAD_IN_MS
+        # 1600 ms bars, the fastest in the collection. The note sits on the
+        # bar line at 20 800, so one step is 19 200 and that is only 1.6 s.
+        screen = self._at_bar(1_600.0,
+                              [self._note(0.0), self._note(20_800.0)])
+        screen._playback_ms = 2_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(17_600.0)
+        assert 20_800.0 - screen._playback_ms >= GAP_LEAD_IN_MS
+
+    def test_a_slow_bar_is_left_exactly_where_it_was(self):
+        """The control: one bar already clears 3 s, so nothing is added.
+        This is what makes the change a repair rather than a re-design."""
+        screen = self._at_bar(5_000.0,
+                              [self._note(0.0), self._note(22_000.0)])
+        screen._playback_ms = 2_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(15_000.0)
+
+    def test_it_never_takes_a_THIRD_bar_line(self):
+        """One extra step, never a loop. Three bars of counting is the player
+        sitting idle rather than reading ahead -- and on the material to hand
+        one step is enough, so a loop would be fitted to nothing."""
+        screen = self._at_bar(1_000.0,
+                              [self._note(0.0), self._note(20_000.0)])
+        screen._playback_ms = 2_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(18_000.0), \
+            "two bars back, even though two bars is still under 3 s"
+
+    def test_the_hud_and_the_key_still_agree_at_the_new_point(self):
+        """One reader: standing where the key would land, the line must stop
+        offering it. A fast song moves that point by a whole bar."""
+        screen = self._at_bar(1_600.0,
+                              [self._note(0.0), self._note(20_800.0)])
+        screen._playback_ms = 17_000.0
+        assert screen._skip_offer()
+        screen._playback_ms = 17_600.0
+        assert screen._skip_offer() is None
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(17_600.0), \
+            "the key moved where the line said there was nothing left"
+
+    def test_a_tab_with_no_bars_falls_back_to_the_seconds(self):
+        """A key that silently does nothing is worse than one that does
+        less, so no measure info keeps the constant it always used."""
+        from pickhero.ui.scrolling import GAP_LEAD_IN_MS, PlayingScreen
+        notes = [self._note(0.0), self._note(21_000.0)]
+        song = Timeline(notes, SongMetadata(title="t", tempo=120))
+        screen = PlayingScreen(song, config=Config())
+        screen._audio_enabled = False
+        layout = screen._layout(self._MockSurface(1280, 720))
+        screen._last_layout = layout
+        screen._recompute_scroll_speed(layout)
+        screen._playback_ms = 2_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(21_000.0 - GAP_LEAD_IN_MS)
+
 
     def test_the_rest_list_is_built_once_per_song_and_never_in_a_frame(self):
         """A walk over every note, so it must not run 60 times a second."""
@@ -4105,6 +4329,183 @@ class TestSkippingALongRest:
             assert calls == []
         finally:
             pygame.quit()
+
+
+class TestARestIsAboutTheNotesYouCanSee:
+    """A stretch where every note is hidden is a rest to the player.
+
+    `_rewind_for_pause` has read the filtered notes since it was built --
+    "a note a filter hides is not an onset the player can see, so it cannot
+    be one of the three they are counting back" -- and the rests never got
+    the same rule. Measured on the player's own tab at a fret limit of 7,
+    the last rest starts visibly at 156.0 s and the key only offered it from
+    174.5: 18.5 s of empty board it refused to skip.
+    """
+
+    _MockSurface = TestSkippingALongRest._MockSurface
+    BAR_MS = TestSkippingALongRest.BAR_MS
+    _screen = TestSkippingALongRest._screen
+
+    @staticmethod
+    def _note(at_ms, fret=0):
+        return NoteEvent(timestamp_ms=at_ms, duration_ms=500.0,
+                         midi_note=40 + fret, string=6, fret=fret)
+
+    def _song(self):
+        """Visible notes, then seven bars of high frets, then visible again.
+
+        Every gap is 2 s, so the TAB has no long rest anywhere -- which is
+        what makes the filtered case a finding rather than an artefact of
+        the fixture.
+        """
+        notes = [self._note(0.0), self._note(500.0)]
+        notes += [self._note(ms, fret=15)
+                  for ms in range(3_000, 17_000, 2_000)]
+        notes.append(self._note(17_000.0))
+        return notes
+
+    def _with_limit(self, limit):
+        screen = self._screen(self._song())
+        screen._max_fret = limit
+        screen._recompute_scroll_speed(screen._last_layout)
+        return screen
+
+    def test_the_tab_itself_has_no_rest(self):
+        assert self._with_limit(24)._rests == []
+
+    def test_but_with_the_frets_filtered_out_there_is_one(self):
+        # From where the last visible note STOPS sounding, which is
+        # the rule `_build_rests` already had.
+        assert self._with_limit(7)._rests == [(1_000.0, 17_000.0)]
+
+    def test_and_the_key_skips_it(self):
+        screen = self._with_limit(7)
+        screen._playback_ms = 2_000.0
+        screen._skip_rest()
+        assert screen._playback_ms > 2_000.0
+
+    def test_while_the_unfiltered_song_rightly_refuses(self):
+        screen = self._with_limit(24)
+        screen._playback_ms = 2_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(2_000.0)
+
+    def test_nothing_left_to_play_follows_the_filter_too(self):
+        """The last onset is cached, so the one place that rebuilds the
+        rests has to drop it -- or a fret limit leaves it answering for
+        notes nobody can see."""
+        notes = [self._note(0.0), self._note(500.0),
+                 self._note(30_000.0, fret=15)]
+        screen = self._screen(notes, duration_pad_ms=20_000.0)
+        before = screen._nothing_left_ms()
+        assert before > 30_000.0
+        screen._max_fret = 7
+        screen._recompute_scroll_speed(screen._last_layout)
+        assert screen._nothing_left_ms() < 2_000.0
+
+
+class TestEAtTheEndOfTheSong:
+    """*"Beim Vorspringen am Ende vom Song mit e -> Spring einfach zum
+    Songende, wenn nichts mehr kommt."*
+
+    The outro is the biggest hole in the material -- 52 s on one song's lead
+    guitar -- and `_build_rests` leaves it out because there is no next note
+    to land in front of. Saying so while the player sits in it was right;
+    refusing to MOVE was not.
+    """
+
+    _MockSurface = TestSkippingALongRest._MockSurface
+    _note = staticmethod(TestSkippingALongRest._note)
+    BAR_MS = TestSkippingALongRest.BAR_MS
+    _screen = TestSkippingALongRest._screen
+
+    def _in_the_outro(self):
+        screen = self._screen([self._note(0.0), self._note(500.0)],
+                              duration_pad_ms=60_000.0)
+        screen._audio_enabled = False
+        screen._playback_ms = 10_000.0
+        return screen
+
+    def test_it_goes_to_the_end(self):
+        screen = self._in_the_outro()
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(
+            screen._timeline.duration_ms)
+
+    def test_it_says_how_much_outro_it_skipped(self):
+        screen = self._in_the_outro()
+        screen._skip_rest()
+        assert "outro" in (screen._status_note_text() or "")
+
+    def test_the_run_is_not_swept_up_as_missed(self):
+        """Nothing is skipped over -- past the last note there is nothing to
+        skip -- so the verdicts behind the playhead stand."""
+        from pickhero.matcher import MatchType, NoteMatcher
+        screen = self._in_the_outro()
+        screen._matcher = NoteMatcher(screen._timeline)
+        for note in screen._timeline.notes:
+            screen._matcher._record_match(note, MatchType.HIT)
+        before = screen._matcher.hits
+        screen._skip_rest()
+        assert screen._matcher.hits == before
+
+    def test_already_at_the_end_says_so_rather_than_seeking(self):
+        screen = self._in_the_outro()
+        screen._playback_ms = screen._timeline.duration_ms
+        seeks = screen._seeks
+        screen._skip_rest()
+        assert screen._seeks == seeks
+        assert "end" in (screen._status_note_text() or "").lower()
+
+    def test_a_loop_outranks_it(self):
+        """Landing outside a loop is undone on the very next frame."""
+        screen = self._in_the_outro()
+        screen._set_loop_start(0.0)
+        screen._set_loop_end(20_000.0)
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(10_000.0)
+        assert "Loop" in (screen._status_note_text() or "")
+
+    def test_the_footer_names_the_key_now_that_it_does_something(self):
+        screen = self._in_the_outro()
+        assert screen._skip_offer()[0] == "end"
+        assert any(text.startswith("E: End")
+                   for text, _ in screen.footer_segments())
+
+    def test_a_long_last_note_no_longer_holds_the_key_shut(self):
+        """It was the END of the last note's ring. On the player's own tab
+        the last onset is at 226.9 s, it stops sounding at 233.5 and the
+        clock runs to 235.6 -- so the key answered in the last 2.1 s of the
+        song and nowhere else."""
+        notes = [self._note(0.0), self._note(1_000.0, dur=20_000.0)]
+        screen = self._screen(notes, duration_pad_ms=40_000.0)
+        screen._audio_enabled = False
+        grace = (screen._config.timing_window_ms + screen._late_window_ms())
+        assert screen._nothing_left_ms() == pytest.approx(1_000.0 + grace)
+        screen._playback_ms = 5_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(
+            screen._timeline.duration_ms)
+
+    def test_but_not_before_the_strike_could_have_arrived(self):
+        """A verdict is settled `timing_window + late_window` after the
+        onset, and not before: that is the budget `strike_delay_budget` is
+        written from."""
+        notes = [self._note(0.0), self._note(1_000.0, dur=20_000.0)]
+        screen = self._screen(notes, duration_pad_ms=40_000.0)
+        screen._audio_enabled = False
+        screen._playback_ms = 1_100.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(1_100.0)
+
+    def test_mid_song_with_no_rest_ahead_it_still_refuses(self):
+        """There is music ahead, so the end of the song is not where the
+        player asked to go."""
+        screen = self._screen([self._note(0.0), self._note(30_000.0)])
+        screen._audio_enabled = False
+        screen._playback_ms = 29_000.0
+        screen._skip_rest()
+        assert screen._playback_ms == pytest.approx(29_000.0)
 
 
 class TestAPressMustBuySomethingVisible:
@@ -4564,13 +4965,34 @@ class TestSayingWhereTheGuessBegins:
         screen._playback_ms = 5_000.0
         assert "before" in screen._beyond_sync_line()
 
-    def test_the_size_offered_is_drift_the_song_already_showed(self):
-        """Not a modelled bound, which would be a promise. The recording
-        wandered this far where somebody was listening."""
+    def test_it_names_how_far_outside_the_playhead_is(self):
+        """The one thing that IS known, and the one a player acts on."""
+        screen = self._screen(self._POINTS)
+        screen._playback_ms = 232_000.0                 # 30 s past 3:22
+        assert "30 s past" in screen._beyond_sync_line()
+        screen._playback_ms = 5_000.0                   # 17 s before 0:22
+        assert "17 s before" in screen._beyond_sync_line()
+
+    def test_it_quotes_no_drift_figure_at_all(self):
+        """`drift_seen_ms()` is the drift over the WHOLE measured span, and
+        it was being offered as the uncertainty over the few seconds being
+        extrapolated. Measured on the player's own Californication that
+        line read 2217 ms where the real guess is 212-273 ms -- and the
+        obvious replacement, the local rate over the distance, says 15 ms.
+        Eight times too big and eighteen times too small, so no number
+        computed from these points may be printed as a bound."""
         screen = self._screen(self._POINTS)
         screen._playback_ms = 232_000.0
+        line = screen._beyond_sync_line()
         spread = max(o for _, o in self._POINTS) - min(o for _, o in self._POINTS)
-        assert f"{spread:.0f} ms" in screen._beyond_sync_line()
+        assert f"{spread:.0f} ms" not in line
+        assert " ms" not in line
+
+    def test_a_long_way_out_reads_in_minutes(self):
+        """"94 s" is not something anybody checks against a transport."""
+        screen = self._screen(self._POINTS)
+        screen._playback_ms = 202_000.0 + 94_000.0
+        assert "1:34 min past" in screen._beyond_sync_line()
 
     def test_a_song_nobody_synced_has_no_edge_to_fall_off(self):
         """One stored offset claims to have been measured nowhere, so there
@@ -5058,3 +5480,721 @@ class TestAHighlightHasToDifferFromWhatItStandsOut_From:
             highlight = theme.feedback_streak
             assert self._distance(highlight, theme.hud_text) > 150, name
             assert self._distance(highlight, theme.hud_accent) > 150, name
+
+
+class TestTheAnchorDoesNotMeasureTheSeek:
+    """*"Bei diesem Lauf wurde sehr wenig erkannt."*
+
+    It was, by the detector: 559 strikes for 484 written picks, on the grid
+    to within 20 ms. What lost 591 notes is how STALE each strike was when
+    the matcher saw it -- `playback_ms - adjusted_ms` in the run log. That
+    sat at 280 ms for a minute, then at 455 for a minute, then at 16, and it
+    changed only where an anchor was taken. Sixteen is impossible: the onset
+    collector waits 139 ms before it emits anything at all.
+
+    `hit_window + late_window` is 409 ms, and past it `_mark_missed_notes`
+    has already resolved the note. The 280 ms block scored 95 % of its
+    notes; the 455 ms block, same riff, same pitches, same detector, scored
+    11 %.
+
+    The anchor pairs `elapsed_ms()` -- the ring's counter, running in the
+    capture thread -- with `_playback_ms`, which only moves when a frame
+    advances it. Anything that happens between the two readings and the
+    moment the song clock restarts is baked into the offset for the whole
+    block. These tests assert that it is not.
+    """
+
+    class _Capture:
+        """A ring counter that runs whether or not the app is looking."""
+
+        def __init__(self, clock):
+            self._clock = clock
+
+        def is_running(self): return True
+        def elapsed_ms(self): return self._clock[0]
+        def get_notes(self): return []
+        def get_strike_windows(self): return []
+        def get_signal_db(self): return -60.0
+        def get_tuner_data(self, raw=False): return (0.0, 0.0)
+
+    class _SlowBacking:
+        """A backing whose seek costs real time, the way a decoder does."""
+
+        def __init__(self, clock, cost_ms):
+            self._clock, self._cost = clock, cost_ms
+
+        def seek(self, ms): self._clock[0] += self._cost
+        def pause(self): pass
+        def update(self, ms): pass
+        def stop(self): pass
+
+    @staticmethod
+    def _song():
+        # Long enough that the positions below are inside it: a seek past the
+        # end is clamped, and toggle_play restarts from the beginning there.
+        return _make_timeline(notes=[NoteEvent(1000, 500, 64, 1, 5),
+                                     NoteEvent(90_000, 500, 64, 1, 5)])
+
+    def _screen(self, clock):
+        from pickhero.matcher import NoteMatcher
+        config = Config()
+        config.count_in_beats = 0
+        song = self._song()
+        screen = PlayingScreen(song, config=config)
+        screen._count_in_ms = 0.0
+        screen._audio_enabled = True
+        screen._audio_capture = self._Capture(clock)
+        screen._matcher = NoteMatcher(song)
+        return screen
+
+    @staticmethod
+    def _reads_as(screen, clock):
+        """Where a strike stamped at the ring's CURRENT position lands."""
+        return clock[0] * screen._tempo_factor + screen._matcher.audio_offset_ms
+
+    def test_resuming_does_not_charge_its_own_slow_work_to_every_strike(self):
+        """`toggle_play` anchors first and starts the clock LAST, on purpose:
+        the recording's seek must not be charged to the song. That is right
+        for the picture and it displaced every strike by the same amount --
+        +168 ms on the player's run, which is 40 % of the whole budget."""
+        clock = [10_000.0]
+        screen = self._screen(clock)
+        screen._midi_player = self._SlowBacking(clock, 300.0)
+        screen._playback_ms = 40_000.0
+        screen.toggle_play()                     # resume: 300 ms of work
+        screen._apply_audio_anchor()             # what the next frame does
+        assert self._reads_as(screen, clock) == pytest.approx(40_000.0, abs=1.0)
+
+    def test_a_seek_does_not_either(self):
+        """`seek()` anchors LAST, after the recording has moved -- and the
+        next frame then charges that same work to the song clock, which is
+        the other sign: a 16 ms pipeline in the log."""
+        clock = [10_000.0]
+        screen = self._screen(clock)
+        screen._midi_player = self._SlowBacking(clock, 300.0)
+        screen._playing = True
+        screen.seek(40_000.0)
+        screen._apply_audio_anchor()
+        assert self._reads_as(screen, clock) == pytest.approx(40_000.0, abs=1.0)
+
+    def test_it_holds_however_long_the_work_takes(self):
+        """The whole point: the anchor must not be a measurement of whatever
+        the machine was busy with. A value fitted to one seek is a value that
+        is wrong at the next."""
+        for cost in (0.0, 50.0, 300.0, 1500.0):
+            clock = [10_000.0]
+            screen = self._screen(clock)
+            screen._midi_player = self._SlowBacking(clock, cost)
+            screen._playback_ms = 40_000.0
+            screen.toggle_play()
+            screen._apply_audio_anchor()
+            assert self._reads_as(screen, clock) == pytest.approx(
+                40_000.0, abs=1.0), f"{cost} ms of work moved the strikes"
+
+    def test_the_anchor_is_not_taken_at_the_call(self):
+        """It is asked for there and taken on the frame. Asserted because
+        that IS the fix: taken at the call, it is paired with a song clock
+        that has not moved yet."""
+        clock = [10_000.0]
+        screen = self._screen(clock)
+        screen._playing = True
+        before = screen._matcher.audio_offset_ms
+        screen.seek(40_000.0)
+        assert screen._reanchor_due
+        assert screen._matcher.audio_offset_ms == before
+        screen._apply_audio_anchor()
+        assert not screen._reanchor_due
+        assert screen._matcher.audio_offset_ms != before
+
+    def test_the_run_log_says_what_every_anchor_did(self):
+        """A run with 112 seeks used a different offset in every block, and
+        the log printed one number at the end. Reconstructing the rest by
+        hand out of the strike table cost a whole session."""
+        clock = [10_000.0]
+        screen = self._screen(clock)
+        screen._playing = True
+        for target in (20_000.0, 40_000.0, 60_000.0):
+            screen.seek(target)
+            screen._apply_audio_anchor()
+        assert len(screen._anchor_moves) == 3
+        song, offset, moved = screen._anchor_moves[-1]
+        assert song == pytest.approx(60_000.0)
+        assert offset == pytest.approx(screen._matcher.audio_offset_ms)
+
+
+class TestTheGraceIsDerivedNotGuessed:
+    """The base of the late window was the literal 150, with a comment saying
+    it "covers the onset collector delay" -- and nothing printed either
+    number, so whether it did was not a question the app could answer.
+
+    It is (COLLECT_FRAMES + 1) hops plus a frame now, which at 44.1 kHz and a
+    512 hop is 133 ms. The old 150 was close, and close by luck: at a 48 kHz
+    device the same constants give a different answer -- and it moved again
+    when `COLLECT_FRAMES` went from 12 to 9, which is exactly the constant
+    nobody would have thought to look at from here.
+
+    At 133 ms the pipeline term now sits UNDER the 150 ms floor, so the late
+    window is the floor and this number only decides how much headroom a
+    strike has before its note is swept.
+    """
+
+    def _screen(self, **audio):
+        config = Config()
+        for name, value in audio.items():
+            setattr(config.audio, name, value)
+        return PlayingScreen(_make_timeline(), config=config)
+
+    def test_it_is_the_collector_the_block_and_a_frame(self):
+        from pickhero.audio.input import OnsetPitchCollector
+        from pickhero.ui.scrolling import FRAME_BUDGET_MS
+        screen = self._screen(sample_rate=44100, hop_size=512)
+        expected = ((OnsetPitchCollector.COLLECT_FRAMES + 1) * 512 / 44100
+                    * 1000.0 + FRAME_BUDGET_MS)
+        assert screen._strike_delay_ms() == pytest.approx(expected)
+        assert screen._strike_delay_ms() == pytest.approx(132.8, abs=0.5)
+
+    def test_a_different_device_gets_a_different_answer(self):
+        """A USB interface that only accepts 48 kHz in Windows shared mode is
+        the commonest device this app meets, and it makes the delay shorter.
+        A constant cannot follow that."""
+        at_44 = self._screen(sample_rate=44100, hop_size=512)._strike_delay_ms()
+        at_48 = self._screen(sample_rate=48000, hop_size=512)._strike_delay_ms()
+        assert at_48 < at_44
+        bigger_hop = self._screen(sample_rate=44100,
+                                  hop_size=1024)._strike_delay_ms()
+        assert bigger_hop > at_44
+
+    def test_the_compensated_latency_is_paid_back_whole(self):
+        """It moves `adjusted_ms` earlier by exactly that much, so the note
+        has to stay alive by exactly that much. Arithmetic, not leniency --
+        capping it would make every strike late on a machine that needs a
+        big offset, which is the fault rather than the guard against it."""
+        screen = self._screen()
+        screen._config.audio_latency_offset_ms = -400.0
+        base = min(300.0, max(150.0, screen._strike_delay_ms()))
+        assert screen._late_window_ms() == pytest.approx(base + 400.0)
+
+    def test_the_pipeline_term_is_capped_where_the_reach_starts_to_grow(self):
+        """Measured on a real take: up to a 300 ms late window the furthest a
+        strike ever reached was exactly `timing_window`. At 325 one credited
+        a note 183 ms away, at 500 one 322 ms away."""
+        from pickhero.ui.scrolling import MAX_PIPELINE_GRACE_MS
+        screen = self._screen(sample_rate=8000, hop_size=4096)  # absurd device
+        assert screen._strike_delay_ms() > MAX_PIPELINE_GRACE_MS
+        assert screen._late_window_ms() == pytest.approx(MAX_PIPELINE_GRACE_MS)
+
+    def test_it_never_drops_under_what_shipped(self):
+        """150 ms is the value this was measured safe at; no device may end
+        up with less grace than that."""
+        screen = self._screen(sample_rate=192000, hop_size=64)
+        assert screen._strike_delay_ms() < 150.0
+        assert screen._late_window_ms() == pytest.approx(150.0)
+
+
+class TestTheLogSaysHowStaleTheStrikesWere:
+    """`late_window_ms` says what the app ALLOWS. Nothing said what it
+    needed, so a run whose strikes arrived 455 ms late looked exactly like
+    one whose strikes arrived 280 ms late -- and those two scored 11 % and
+    95 % of the same riff.
+    """
+
+    def _screen_with(self, delays):
+        from pickhero.matcher import NoteMatcher, StrikeTrace
+        config = Config()
+        config.timing_window_ms = 150.0
+        screen = PlayingScreen(_make_timeline(), config=config)
+        screen._matcher = NoteMatcher(_make_timeline(), late_window_ms=259.0)
+        for i, d in enumerate(delays):
+            screen._matcher.strike_trace.append(StrikeTrace(
+                strike_ms=float(i), adjusted_ms=float(i),
+                playback_ms=float(i) + d, midi_note=40, confidence=1.0,
+                unpitched=False, subharmonic=False, outcome="hit",
+                note_ms=None, semitones=0))
+        return screen
+
+    def _log(self, screen):
+        import io
+        buffer = io.StringIO()
+        screen._write_run_log(buffer)
+        return buffer.getvalue()
+
+    def test_a_healthy_run_reports_its_spare(self):
+        text = self._log(self._screen_with([280.0] * 100))
+        assert "strike_delay_median\t280" in text
+        assert "strike_delay_budget\t409" in text
+        assert "strike_delay_over_budget_percent\t0" in text
+
+    def test_the_run_that_lost_the_notes_says_so_in_one_line(self):
+        """455 ms against a 409 ms budget: every strike arrives to find its
+        note already marked missed."""
+        text = self._log(self._screen_with([455.0] * 100))
+        assert "strike_delay_median\t455" in text
+        assert "strike_delay_over_budget_percent\t100" in text
+        assert "100 of 100 strikes arrived after their note" in text
+
+    def test_the_spare_is_signed_so_a_shortfall_reads_as_one(self):
+        assert "+129 ms spare" in self._log(self._screen_with([280.0] * 10))
+        assert "-46 ms spare" in self._log(self._screen_with([455.0] * 10))
+
+    def test_a_run_with_no_strikes_says_nothing_rather_than_zero(self):
+        """Nothing heard is not the same as nothing late, and a zero there
+        would claim the pipeline was perfect on a run with no audio at all."""
+        assert "strike_delay_median" not in self._log(self._screen_with([]))
+
+
+class TestThePickerCombinesTwoTracks:
+    """M marks a row into the merge, and the press ORDER is the priority.
+
+    *"Spur 3 ist die Hauptspur. Immer wenn sie leer ist, füll sie mit Spur 2
+    auf."* -- so the panel has to say which one wins, not merely which two
+    were marked.
+    """
+
+    def _screen(self):
+        screen = PlayingScreen(_make_timeline(), config=Config())
+        screen.set_track_options([(0, "1. Rhythm"), (1, "2. Lead"),
+                                  (2, "3. Bass")], 1)
+        screen._track_menu_open = True
+        return screen
+
+    def _press(self, screen, key):
+        return screen._handle_track_menu_event(
+            pygame.event.Event(pygame.KEYDOWN, key=key, mod=0, unicode=""))
+
+    def test_a_plain_song_marks_nothing(self):
+        screen = self._screen()
+        assert screen._merge_picked == []
+        assert screen._merge_line() == ""
+
+    def test_m_marks_the_row_under_the_cursor(self):
+        screen = self._screen()
+        self._press(screen, pygame.K_m)          # cursor sits on the current track
+        assert screen._merge_picked == [1]
+
+    def test_pressing_m_again_takes_it_out(self):
+        screen = self._screen()
+        self._press(screen, pygame.K_m)
+        self._press(screen, pygame.K_m)
+        assert screen._merge_picked == []
+
+    def test_the_order_of_the_presses_is_the_priority(self):
+        screen = self._screen()
+        self._press(screen, pygame.K_m)          # 2. Lead first -- the main part
+        self._press(screen, pygame.K_UP)
+        self._press(screen, pygame.K_m)          # 1. Rhythm second -- the filler
+        assert screen._merge_picked == [1, 0]
+        result = self._press(screen, pygame.K_RETURN)
+        assert result == ("select_merge", [1, 0])
+
+    def test_one_marked_row_is_not_a_merge(self):
+        """Enter on a single mark still picks a track, because one track is
+        what that is."""
+        screen = self._screen()
+        self._press(screen, pygame.K_UP)
+        self._press(screen, pygame.K_m)
+        assert self._press(screen, pygame.K_RETURN) == ("select_track", 0)
+
+    def test_the_line_says_which_one_wins(self):
+        screen = self._screen()
+        self._press(screen, pygame.K_m)
+        self._press(screen, pygame.K_UP)
+        self._press(screen, pygame.K_m)
+        line = screen._merge_line()
+        assert "2. Lead" in line
+        assert line.index("2. Lead") < line.index("1. Rhythm")
+        assert "filled from" in line
+
+    def test_a_single_mark_says_it_needs_a_second(self):
+        screen = self._screen()
+        self._press(screen, pygame.K_m)
+        assert "M" in screen._merge_line()
+
+    def test_re_picking_the_same_merge_reloads_nothing(self):
+        screen = PlayingScreen(_make_timeline(), config=Config())
+        screen.set_track_options([(0, "1. Rhythm"), (1, "2. Lead")], 1, [1, 0])
+        screen._track_menu_open = True
+        assert screen._merge_picked == [1, 0]
+        assert self._press(screen, pygame.K_RETURN) is None
+
+    def test_leaving_a_merge_for_its_own_lead_track_is_still_a_change(self):
+        """Enter on the lead track of a live merge has to reload: the index
+        is unchanged and the ARRANGEMENT is not."""
+        screen = PlayingScreen(_make_timeline(), config=Config())
+        screen.set_track_options([(0, "1. Rhythm"), (1, "2. Lead")], 1, [1, 0])
+        screen._track_menu_open = True
+        self._press(screen, pygame.K_m)          # unmark 2. Lead
+        self._press(screen, pygame.K_UP)
+        self._press(screen, pygame.K_m)          # unmark 1. Rhythm
+        assert self._press(screen, pygame.K_RETURN) == ("select_track", 0)
+
+    def test_a_run_of_a_merge_is_not_a_run_of_its_lead_track(self):
+        screen = PlayingScreen(_make_timeline(), config=Config())
+        screen.set_track_options([(0, "1. Rhythm"), (1, "2. Lead")], 1)
+        plain = screen.run_track_id()
+        screen.set_track_options([(0, "1. Rhythm"), (1, "2. Lead")], 1, [1, 0])
+        assert screen.run_track_id() != plain
+        assert screen.run_track_id() < 0
+
+    def test_the_panel_does_not_resize_when_a_row_is_marked(self):
+        """The room for the merge line is always there. A panel that grew
+        under the cursor is the feedback loop the footer already paid for."""
+        import inspect
+        from pickhero.ui.scrolling import track_menu_box
+        # Asserted on the SIGNATURE, so the loop is impossible rather than
+        # merely absent today: it takes the row widths and how many rows,
+        # and cannot see the sentence M puts under them.
+        taken = list(inspect.signature(track_menu_box).parameters)
+        assert taken == ["row_widths", "rows"]
+        # And the line it reserves room for really fits under the last row.
+        _, height = track_menu_box([100], 3)
+        assert height >= scrolling.TRACK_MENU_ROW_H * 3 + 52 + 18
+
+
+class TestTheHelpPageFitsOnTheScreen:
+    """Every line the help claims to carry has to be inside the window.
+
+    Three whole sections -- "What you see", "Sound and scoring" and the
+    sync block -- were drawn from y=581 to y=1425 against a bottom edge of
+    690 at the default 1280x720 window. They were in `help_blocks()`, they
+    were rendered, and they were off the screen, which is how the player
+    came to ask which key resets the audio on a page that documents it.
+    """
+
+    def _pages(self, screen, h: int):
+        from pickhero.ui.scrolling import (HELP_BOTTOM_PAD_PX, HELP_TOP_PX,
+                                           help_block_height, help_page_layout)
+        blocks = screen.help_blocks()
+        heights = [help_block_height(len(items), size)
+                   for _, items, size in blocks]
+        pages = help_page_layout(heights, HELP_TOP_PX, h - HELP_BOTTOM_PAD_PX)
+        return blocks, heights, pages
+
+    def test_no_block_is_drawn_past_the_bottom_edge(self):
+        from pickhero.ui.scrolling import HELP_BOTTOM_PAD_PX
+        screen = PlayingScreen(_make_timeline())
+        for h in (640, 720, 900, 1080, 1200):
+            blocks, heights, pages = self._pages(screen, h)
+            bottom = h - HELP_BOTTOM_PAD_PX
+            for page in pages:
+                for index, _col, y in page:
+                    end = y + heights[index]
+                    assert end <= bottom, (
+                        f"{blocks[index][0]!r} runs to {end} at {h} px "
+                        f"(bottom {bottom})")
+
+    def test_every_block_is_on_exactly_one_page(self):
+        screen = PlayingScreen(_make_timeline())
+        for h in (640, 720, 1080):
+            blocks, _heights, pages = self._pages(screen, h)
+            placed = [index for page in pages for index, _c, _y in page]
+            assert sorted(placed) == list(range(len(blocks)))
+
+    def test_the_default_window_really_needs_more_than_one_page(self):
+        """Or this test would pass on a help page nobody can overflow."""
+        screen = PlayingScreen(_make_timeline())
+        _blocks, _heights, pages = self._pages(screen, 720)
+        assert len(pages) > 1
+
+    def test_h_walks_the_pages_and_then_closes(self):
+        screen = PlayingScreen(_make_timeline())
+        screen._last_layout = None          # falls back to 720
+        assert not screen._show_help
+        screen._step_help()
+        assert screen._show_help and screen._help_page == 0
+        pages = screen._help_page_count()
+        assert pages > 1
+        for expected in range(1, pages):
+            screen._step_help()
+            assert screen._show_help and screen._help_page == expected
+        screen._step_help()
+        assert not screen._show_help
+
+    def test_reopening_starts_at_the_first_page(self):
+        screen = PlayingScreen(_make_timeline())
+        screen._last_layout = None
+        screen._step_help()
+        screen._step_help()
+        assert screen._help_page == 1
+        screen._show_help = False           # left the help some other way
+        screen._step_help()
+        assert screen._help_page == 0
+
+    def test_a_tall_window_needs_no_second_page(self):
+        screen = PlayingScreen(_make_timeline())
+        _blocks, _heights, pages = self._pages(screen, 1080)
+        assert len(pages) == 1
+
+    def test_a_block_taller_than_a_column_is_drawn_rather_than_dropped(self):
+        from pickhero.ui.scrolling import help_page_layout
+        pages = help_page_layout([50, 5000, 50], 56, 690)
+        placed = [index for page in pages for index, _c, _y in page]
+        assert sorted(placed) == [0, 1, 2]
+
+
+class TestShiftAIsWrittenDownInWordsSomebodyWouldSearchFor:
+    def test_the_audio_reset_says_reset(self):
+        screen = PlayingScreen(_make_timeline())
+        text = "  ".join(screen.help_lines())
+        assert "Shift+A: reset the audio" in text
+
+
+class TestTheSoundCardsClockIsTrackedNotTrusted:
+    """"Warum wird hier in Takt 64-67 so wenig erkannt?"
+
+    Because the strikes arrived 718-860 ms stale against a 630 ms budget, and
+    past that the note has already been swept to MISS. Every written pitch in
+    bars 65-67 WAS heard, at confidence 1.00, within 400 ms. Bars 68-71 -- the
+    same playing, right after a re-anchor had reset the lag to 393 ms -- went
+    almost entirely green.
+
+    Measured over a 60 s stretch of that run with no anchor and no recording
+    pull in it: the ring buffer's sample counter advanced 60 070 ms while the
+    song clock advanced 60 436. **0.61 %**, about 6 ms a second, crossing the
+    budget after a minute of playing. That is also why pausing helped -- the
+    resume re-anchors.
+    """
+
+    class _Drifting:
+        """A capture whose sample counter runs slow against the wall clock.
+
+        Which is what a sound card does: `elapsed_ms()` is
+        `written / sample_rate`, and nothing makes the device's crystal agree
+        with `perf_counter`.
+        """
+
+        def __init__(self, rate=1.0):
+            self.heard = 0.0
+            self.rate = rate
+
+        def tick(self, real_ms):
+            self.heard += real_ms * self.rate
+
+        def elapsed_ms(self) -> float:
+            return self.heard
+
+        def get_notes(self):
+            return []
+
+        def get_strike_windows(self):
+            return []
+
+        # What a real frame also asks a capture for.
+        def get_signal_db(self):
+            return -20.0
+
+        def get_tuner_data(self, raw=False):
+            return 0.0, 0.0
+
+    def _screen(self, rate=0.9939):
+        from pickhero.matcher import NoteMatcher
+        # A song long enough that a frame cannot reach the end of it: this
+        # class spends minutes of playing on purpose.
+        timeline = _make_timeline(notes=[NoteEvent(600_000, 500, 64, 1, 5)])
+        screen = PlayingScreen(timeline, config=Config())
+        screen._matcher = NoteMatcher(timeline)
+        screen._audio_capture = self._Drifting(rate)
+        screen._playing = True
+        screen._playback_ms = 0.0
+        screen._audio_anchor_ms = 0.0
+        screen._audio_anchor_song_ms = 0.0
+        screen._matcher.audio_offset_ms = 0.0
+        return screen
+
+    def _lag(self, screen):
+        """How stale a strike stamped NOW would look to the matcher.
+
+        `playback - (stamp x tempo + offset)`, which is the `stale` column of
+        the run log's strike table.
+        """
+        stamp = screen._audio_capture.elapsed_ms()
+        return screen._playback_ms - (stamp * screen._tempo_factor
+                                      + screen._matcher.audio_offset_ms)
+
+    def _play(self, screen, seconds, frame_s=1 / 60, track=True):
+        for _ in range(int(seconds / frame_s)):
+            screen._audio_capture.tick(frame_s * 1000.0)
+            screen._playback_ms += frame_s * 1000.0 * screen._tempo_factor
+            if track:
+                screen._track_audio_clock(frame_s)
+
+    def test_untracked_the_lag_grows_until_no_note_can_be_reached(self):
+        """The bug, stated as the thing the fix has to beat."""
+        screen = self._screen()
+        self._play(screen, 60.0, track=False)
+        assert self._lag(screen) > 300.0        # measured 367 on his own run
+
+    def test_tracked_it_stays_inside_the_slack(self):
+        screen = self._screen()
+        self._play(screen, 60.0)
+        assert abs(self._lag(screen)) <= scrolling.AUDIO_CLOCK_SLACK_MS + 5.0
+
+    def test_and_still_does_after_ten_minutes(self):
+        """The failure was one that only shows with time, so the test has to
+        spend some."""
+        screen = self._screen()
+        self._play(screen, 600.0)
+        assert abs(self._lag(screen)) <= scrolling.AUDIO_CLOCK_SLACK_MS + 5.0
+
+    def test_a_counter_running_fast_is_corrected_too(self):
+        """It would place a strike in the FUTURE, which loses the note just as
+        surely as placing it in the past."""
+        screen = self._screen(rate=1.0061)
+        self._play(screen, 60.0)
+        assert abs(self._lag(screen)) <= scrolling.AUDIO_CLOCK_SLACK_MS + 5.0
+
+    def test_a_device_that_keeps_time_is_left_alone(self):
+        """The control. A correction that fires when there is nothing wrong is
+        a correction nobody can calibrate."""
+        screen = self._screen(rate=1.0)
+        self._play(screen, 60.0)
+        assert screen._audio_clock_pulled_ms == 0.0
+        assert screen._matcher.audio_offset_ms == 0.0
+
+    def test_one_frame_can_never_displace_a_queued_strike(self):
+        """It creeps. A jump would move every strike already in the queue,
+        which is what a re-anchor is for -- and a re-anchor throws the queue
+        away first, precisely because it may not."""
+        screen = self._screen()
+        screen._matcher.audio_offset_ms = -5_000.0      # a wild error
+        before = screen._matcher.audio_offset_ms
+        screen._track_audio_clock(1 / 60)
+        moved = abs(screen._matcher.audio_offset_ms - before)
+        assert moved <= 1000.0 / 60 * scrolling.AUDIO_CLOCK_PULL_FRACTION + 1e-6
+
+    def test_it_stands_down_while_an_anchor_is_pending(self):
+        """An event owns the clocks that frame, and the anchor is the right
+        answer for an event."""
+        screen = self._screen()
+        screen._matcher.audio_offset_ms = -5_000.0
+        screen._reanchor_due = True
+        screen._track_audio_clock(1 / 60)
+        assert screen._matcher.audio_offset_ms == -5_000.0
+
+    def test_it_stands_down_while_paused(self):
+        screen = self._screen()
+        screen._playing = False
+        screen._matcher.audio_offset_ms = -5_000.0
+        screen._track_audio_clock(1 / 60)
+        assert screen._matcher.audio_offset_ms == -5_000.0
+
+    def test_the_recording_pull_cannot_fight_it(self):
+        """`_follow_recording` moves `_playback_ms` and the offset by the SAME
+        step, and the error here is the difference between them -- so its
+        contribution cancels and neither loop chases the other."""
+        screen = self._screen(rate=1.0)
+        screen._track_audio_clock(1 / 60)            # settle
+        pulled = screen._audio_clock_pulled_ms
+        screen._playback_ms += 400.0
+        screen._matcher.audio_offset_ms += 400.0
+        screen._audio_anchor_song_ms += 400.0
+        screen._track_audio_clock(1 / 60)
+        assert screen._audio_clock_pulled_ms == pulled
+
+    def test_a_restarted_capture_is_a_new_clock_not_a_leap_backwards(self):
+        """`AudioCapture.start()` builds a new ring with the counter at zero.
+        Counted as elapsed time that would be minutes of negative drift."""
+        screen = self._screen(rate=1.0)
+        self._play(screen, 5.0)
+        heard = screen._audio_clock_heard_ms
+        screen._audio_capture.heard = 0.0
+        screen._track_audio_clock(1 / 60)
+        assert screen._audio_clock_heard_ms == pytest.approx(heard)
+
+    def test_the_ratio_is_what_the_two_clocks_actually_did(self):
+        screen = self._screen(rate=0.9939)
+        self._play(screen, 60.0)
+        ratio = screen._audio_clock_song_ms / screen._audio_clock_heard_ms
+        assert ratio == pytest.approx(1 / 0.9939, abs=0.0005)
+
+    def test_it_is_really_wired_into_the_frame(self):
+        """A correction nothing calls is a feature that ships doing nothing,
+        which this project has now shipped four times. So the real `update()`
+        loop is driven, not the helper."""
+        import time as _time
+        screen = self._screen()
+        screen._playing = True
+        screen._last_tick = _time.perf_counter() - 0.1
+        screen._audio_capture.tick(100.0 * screen._audio_capture.rate)
+        screen._matcher.audio_offset_ms = -400.0          # an error to correct
+        before = screen._matcher.audio_offset_ms
+        screen.update()
+        assert screen._matcher.audio_offset_ms != before
+        assert screen._audio_clock_pulled_ms > 0.0
+
+
+class TestTheTuningStripIsClickable:
+    """*"Mach die Stimmung klickbar mit Maus bitte."*
+
+    The strip already answers "what is my guitar in, what was this written
+    in, and what else could I play it as" by looking. Pressing R to ACT on
+    that answer is the key walking a list the eye has already read -- and it
+    is the most expensive key in the app, because every step reloads the song
+    and rebuilds the stretched recording.
+    """
+
+    def _screen(self, tuning_name="Drop C", transpose=0):
+        from pickhero.audio.note_utils import NAMED_TUNINGS
+        shape = dict(NAMED_TUNINGS)[tuning_name]
+        played = {s: v + transpose for s, v in shape.items()}
+        song = Timeline(
+            [NoteEvent(timestamp_ms=0.0, duration_ms=500.0,
+                       midi_note=36 + transpose, string=6, fret=0)],
+            SongMetadata(title="t", tempo=120, tuning=played),
+            measures=[MeasureInfo(index=0, start_ms=0.0, end_ms=2000.0)])
+        screen = PlayingScreen(song, config=Config(), song_key="s",
+                               transpose=transpose)
+        pygame.init()
+        screen.render(pygame.display.set_mode((1280, 720)))
+        return screen
+
+    def _click(self, screen, pos):
+        return screen.handle_event(pygame.event.Event(
+            pygame.MOUSEBUTTONDOWN, button=1, pos=pos))
+
+    def test_the_strip_knows_where_every_tuning_landed(self):
+        screen = self._screen()
+        assert len(screen._tuning_hits) == len(screen.tuning_segments())
+
+    def test_clicking_one_transposes_to_it(self):
+        screen = self._screen()
+        wanted = next(shift for _rect, shift in screen._tuning_hits
+                      if shift != screen._transpose)
+        rect = next(r for r, s in screen._tuning_hits if s == wanted)
+        assert self._click(screen, rect.center) == ("transpose", wanted)
+
+    def test_the_click_and_the_key_agree(self):
+        """One helper answers both, so a click and a press cannot come to
+        mean different things -- the property R's own HUD line is held to."""
+        screen = self._screen()
+        order, here = screen._tuning_order()
+        by_key = screen._next_tuning(+1)
+        rect = next(r for r, s in screen._tuning_hits
+                    if s == order[here + 1][1])
+        again = self._screen()
+        assert self._click(again, rect.center) == by_key
+
+    def test_clicking_the_one_being_played_changes_nothing(self):
+        screen = self._screen()
+        rect = next(r for r, s in screen._tuning_hits
+                    if s == screen._transpose)
+        assert self._click(screen, rect.center) is None
+
+    def test_a_click_somewhere_else_is_not_a_tuning(self):
+        screen = self._screen()
+        assert self._click(screen, (640, 700)) != ("transpose", 0)
+
+    def test_a_song_with_nothing_to_step_to_offers_only_itself(self):
+        """DADGAD is nobody's transposition, so the strip is one word and
+        clicking it moves nothing -- which is the same answer R gives."""
+        screen = self._screen("DADGAD")
+        assert [s for _r, s in screen._tuning_hits] == [0]
+        assert self._click(screen, screen._tuning_hits[0][0].center) is None
+
+    def test_a_frame_that_draws_no_strip_leaves_no_targets(self):
+        """Otherwise last frame's rects answer a click on this frame's
+        screen -- and this one reloads the song."""
+        screen = self._screen()
+        assert screen._tuning_hits
+        screen._tuning_hits = [(pygame.Rect(0, 0, 10, 10), 99)]
+        screen.render(pygame.display.set_mode((1280, 720)))
+        assert 99 not in [s for _r, s in screen._tuning_hits]
