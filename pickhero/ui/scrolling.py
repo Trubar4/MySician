@@ -333,9 +333,9 @@ MP3_STALL_SLACK_MS = 250.0
 # completion screen must not grade the same run differently.
 from pickhero.level import (  # noqa: E402
     CLIPPING_DB, LEVEL_DECAY_DB, NOISE_MARGIN_DB, PLAYING_WINDOW_DB,
-    QUIET_MARGIN_DB, QUIET_PEAK_DB, ROOM_SAMPLES, ROOM_STEP, ROOM_WINDOW,
-    quietest_stretch,
-    SIGNAL_UNKNOWN_DB, gate_band, suggested_gate_db)
+    QUIET_MARGIN_DB, QUIET_PEAK_DB, ROOM_SAMPLES,
+    ROOM_STEP, ROOM_WINDOW, hears_the_room, quietest_stretch,
+    SIGNAL_UNKNOWN_DB, gate_band, suggested_gate_db, too_quiet)
 
 # Auto-sync confidence. Scatter does not invalidate the median — a player is
 # simply not a metronome — it only means more strikes are needed before the
@@ -7077,10 +7077,14 @@ class PlayingScreen:
             return ""
         if peak >= CLIPPING_DB:
             return "Too loud — turn the interface down (it distorts the pitch)"
-        if peak < QUIET_PEAK_DB:
-            # The detector's own limit, not the gate's. Below this the strikes
-            # keep coming and their pitch goes wrong, which reads as bad
-            # playing and is not.
+        # The detector's own limit, not the gate's. Below it the strikes keep
+        # coming and their pitch goes wrong, which reads as bad playing and is
+        # not. Asked of the playing MEDIAN (see `level.too_quiet`), and of the
+        # peak only until enough hops have been heard to have a median -- the
+        # peak is the older, less sensitive reading of the same bound, so the
+        # first seconds of a run are no more trigger-happy than they were.
+        heard = self._playing_median_db()
+        if too_quiet(heard if heard is not None else peak):
             return ("Input too quiet for reliable pitch — turn the interface "
                     "up (notes will come back as the wrong note)")
         # A room louder than any gate may exclude is not a level problem and
@@ -7101,14 +7105,15 @@ class PlayingScreen:
         # ceiling is a loud room, and a loud room with a real instrument in
         # front of the microphone is not this fault.
         #
-        # Measured: the laptop microphone array read -37.3 room against -37.2
-        # playing -- 0.1 dB. The Focusrite reads 20.8 dB. QUIET_MARGIN_DB is
-        # the same 12 dB the gate band already uses for "clear of the room",
-        # and it separates the two by eight decibels either way.
+        # ONE implementation, in `level`, because the completion screen and
+        # the run log ask the same question of the same run -- and because
+        # the 12 dB this borrowed from the gate band then convicted the
+        # player's Focusrite at 10.2 dB separation on a run that scored 88 %.
+        # `ROOM_SEPARATION_DB` carries every case measured.
         room = self.room_db()
         playing = self._playing_median_db()
         if (room is not None and playing is not None
-                and playing - room < QUIET_MARGIN_DB):
+                and hears_the_room(playing, room)):
             return ("Input is hearing the room, not the guitar — wrong "
                     "device? Pick your interface with D in the song list")
         if self._auto_gate:

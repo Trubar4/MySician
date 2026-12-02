@@ -264,6 +264,75 @@ class TestTheRunLogNamesIt:
         assert "gap slack 400 ms" in line
         assert "pull slack 200 ms" in line
 
+    def test_the_pulled_line_names_the_slack_that_decided(self):
+        """`worst error 59 ms (slack 25)` on a device whose pull slack is 29.
+
+        The worst error is only readable beside the threshold it was compared
+        against, and that line printed the CONSTANT -- two readers of one
+        answer, contradicting the `input_delivery` line two rows above it.
+        The project has paid for exactly this once before, at `describe()`
+        claiming a buffer for a mixer it had not opened.
+        """
+        import io
+
+        import pygame
+
+        from pickhero.config import Config as C
+        from pickhero.matcher import NoteMatcher
+        from pickhero.tabs.loader import NoteEvent, SongMetadata
+        from pickhero.tabs.timeline import Timeline
+        from pickhero.ui.scrolling import AUDIO_CLOCK_SLACK_MS, PlayingScreen
+
+        pygame.init()
+        pygame.display.set_mode((320, 240))
+        timeline = Timeline(
+            [NoteEvent(timestamp_ms=0.0, duration_ms=100.0, midi_note=40,
+                       string=6, fret=0, measure=0)],
+            SongMetadata(title="t", tempo=120))
+        screen = PlayingScreen(timeline, config=C(), song_key="t")
+        screen._matcher = NoteMatcher(timeline, timing_window_ms=150.0)
+        screen._audio_capture = _Burst()
+        buffer = io.StringIO()
+        screen._write_run_log(buffer)
+        line = [ln for ln in buffer.getvalue().splitlines()
+                if ln.startswith("audio_clock_pulled_ms")][0]
+        # _Burst hands over 100 ms at once, so the slack really applied is
+        # 200 and the constant is 25. The premise of the test is that the two
+        # differ at all.
+        assert AUDIO_CLOCK_SLACK_MS != 200.0
+        assert "(slack 200)" in line
+        assert f"(slack {AUDIO_CLOCK_SLACK_MS:.0f})" not in line
+
+    def test_and_on_a_small_block_it_is_the_floor(self):
+        """The control: where the device delivers one hop, the constant IS
+        the effective slack and the line must not change."""
+        import io
+
+        import pygame
+
+        from pickhero.config import Config as C
+        from pickhero.matcher import NoteMatcher
+        from pickhero.tabs.loader import NoteEvent, SongMetadata
+        from pickhero.tabs.timeline import Timeline
+        from pickhero.ui.scrolling import AUDIO_CLOCK_SLACK_MS, PlayingScreen
+
+        pygame.init()
+        pygame.display.set_mode((320, 240))
+        timeline = Timeline(
+            [NoteEvent(timestamp_ms=0.0, duration_ms=100.0, midi_note=40,
+                       string=6, fret=0, measure=0)],
+            SongMetadata(title="t", tempo=120))
+        screen = PlayingScreen(timeline, config=C(), song_key="t")
+        screen._matcher = NoteMatcher(timeline, timing_window_ms=150.0)
+        capture = _Burst()
+        capture.delivery_ms = 11.6
+        screen._audio_capture = capture
+        buffer = io.StringIO()
+        screen._write_run_log(buffer)
+        line = [ln for ln in buffer.getvalue().splitlines()
+                if ln.startswith("audio_clock_pulled_ms")][0]
+        assert f"(slack {AUDIO_CLOCK_SLACK_MS:.0f})" in line
+
 
 class _Burst:
     """A capture that answers the three questions the run log asks."""

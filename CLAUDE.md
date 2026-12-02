@@ -101,13 +101,13 @@ the file records it. Read these first; they are what to check before building an
 | how often | the lesson |
 |---|---|
 | **18x** | **Absence of evidence is not evidence.** The commonest thing in this signal path is nothing at all -- no pitch, no window, no strike. A rule may acquit on silence and may never convict on it. `chord_verify` marks a string wrong only on positive evidence of a WRONG pitch; the rescue only ever acquits; a drained verdict abstains from both sides of every count. |
-| **15x** | **One plan, many readers.** Two pieces of code answering one question come to answer it differently, and the one that decides is never the one that does the work. Found at the repeats, the transpose, the shifted keys, the per-song settings, the capability check against the permission check, `FRAME_BUDGET_MS` defined twice. The fix is always one implementation, never two that agree today. |
+| **16x** | **One plan, many readers.** Two pieces of code answering one question come to answer it differently, and the one that decides is never the one that does the work. Found at the repeats, the transpose, the shifted keys, the per-song settings, the capability check against the permission check, `FRAME_BUDGET_MS` defined twice, the room rule copied into the live HUD and the run log's own slack. The fix is always one implementation, never two that agree today. |
 | **14x** | **A tool that measures itself.** Every single time, the tell was a CONTROL that came back wrong -- a damped take gaining notes, a known-good song reading 16 %, a sweep gated on the very value it was testing, a margin filter switching itself off and looking like an improvement, a drift read with the median where the span was the question, a gap filter rejecting exactly the frames that carried the audio. Before believing any measurement, check that its control can still fail -- and that the project has not already built the instrument. |
 | **10x** | **A feature that cannot be seen working is indistinguishable from one that does not work.** `D` wrote a file and said nothing. The automatic gate shipped inert. The sync source decided in secret. The help page drew three sections off the bottom edge. Three measurements in a row were taken of settings that were not on. Whatever it does, say it -- on the screen where it applies, in the words the log will use. |
 | **7x** | **Nothing inside the run-to-run spread is a finding.** On these machines a frame time swings by a factor of two in one condition; so does `frames_uneven_percent`. A single run of anything carries that, and a change has to clear it before it is a change. This rule was written down and then broken three times in the same session. |
 | **7x** | **Tested and used by nobody.** `system_pitch`, `PAPER`, `_mp3_plan`, `Tracked.bar_gap`, `_rest_hud_text`, `MIN_SYNC_SPAN_MS`, `_mp3_rate` -- each had a test, a docstring and no caller. Delete it with the rule it existed for, or it will be read as live. |
 | **5x** | **Whichever variable just moved gets the blame.** The frame cost was explained by the build, then the laptop, then the microphone; two of the three were refuted and the third was the one dismissed first. When two things moved, neither is the cause yet. |
-| **5x** | **A threshold nobody fitted will one day answer the opposite of the measurement it is made of.** `check_song_sync.py` printed "in sync" at 2.9 s against a guessed 3 s while measuring -1.08 %. Every constant in this project names what fitted it, or says that nothing did. |
+| **6x** | **A threshold nobody fitted will one day answer the opposite of the measurement it is made of.** `check_song_sync.py` printed "in sync" at 2.9 s against a guessed 3 s while measuring -1.08 %; `QUIET_MARGIN_DB`, borrowed from the gate band, convicted a healthy Focusrite. Every constant in this project names what fitted it, or says that nothing did -- **and names the QUANTITY it is a threshold on**, because a bound fitted against a peak will one day be asked of a median. |
 | **4x** | **A number is only readable next to what it is a number of.** Strikes heard beside notes credited. The practice speed beside a take. The suggested gate beside the percentage of audio the old one discarded. The view and the window size beside a frame time. A percentage on its own cannot be debugged. |
 | **4x** | **A constant that changes nothing is a constant nobody can calibrate.** `onset_min_interval_ms` lasted an hour; the 80 ms hit window, the shorter chord card, the lowered `MIN_WINDOW_MS` and the DTW map were all built, measured and thrown away. Measuring away a candidate fix is half the value of measuring at all. |
 | **5x** | **A rule applied in one of the two places it belongs will be found again from the other side.** `shift_held` reached ten shortcuts and not the song list. The spike filter reached the listening and not the bar map. The footer wrap reached the playing screen and not the song list. Raising `SYNC_PULL_FRACTION` reached the constant and not the four chapters and one code comment that quote it. Close the class, not the instance. |
@@ -3932,14 +3932,17 @@ pickhero/
   because a synthetic attack is instantaneous and fires on the same hop either way — `tools/check_stamp.py` holds it on real takes
 - `tests/test_detector.py` — feed known sine waves to aubio, verify correct note detection
 - `tests/test_tempo_sections.py` — the run split by the speed each stretch was played at, the strip tick, and that the completion screen says it
-- `tests/test_level_report.py` — the verdict on a run's input level, the automatic gate surviving a keypress, and the clock ratio not counting pauses; four of its tests fail on the unfixed code
+- `tests/test_level_report.py` — the verdict on a run's input level, the automatic gate surviving a keypress, and the clock
+  ratio not counting pauses, plus the two faults a healthy 88 % run exposed: a room rule that convicted a Focusrite at
+  10.2 dB separation and a quiet rule asked of the peak where the median was the question, each held against the live HUD
+  as well as the report, since both had their own copy. Ten of its tests fail on the unfixed code
 - `tests/test_take.py` — recording a take from inside the app: the real audio callback drives it, a stalled write loses blocks instead of blocking, the manifest is the shape the analysis tools already read, and the audio-to-song mapping is marked whenever it moves (driven through the real `update()`, including across a pause); ten of its tests fail on the unfixed code
 - `tests/test_room_and_clock.py` — the room as the quietest stretch rather than the average of the count-in, and the clock ratio driven
   through the real `update()` (which is where the first fix missed it); nine of its ten fail on the unfixed code, and the tenth is the
   control. Plus the two tolerances read in BLOCKS rather than milliseconds, against a capture that hands over 100 ms at a time the way
   the player's Mac does: four of those eight fail on the unfixed rule, and two of the four that pass assert the old rule's own fault
 - `tests/test_input_latency.py` — what the input stream is asked to negotiate, what it really opened with, and how much it hands over at
-  once: the fall-back for a device that refuses it (and that a device which will not open at all still raises), the block as the floor,
+  once, and that the run log names the slack that DECIDED rather than the constant: the fall-back for a device that refuses it (and that a device which will not open at all still raises), the block as the floor,
   and that nothing unusable out of PortAudio reaches the tolerances derived from it
 - `tests/test_chord_shape_cost.py` — that no frame derives a chord shape, that the map really holds them, and that the log names what it was drawing; seven of its eight fail on the unfixed code
 - `tests/test_resampler.py` — what survives a resample and what arrives that was never played; seven of its tests fail on linear interpolation
@@ -10859,3 +10862,55 @@ machine chooses* does not merely lose accuracy when that machine changes -- it i
 reasoned against "one callback block" and two of them were written as milliseconds: both said 11.6 ms out loud and neither said
 which machine's. `AUDIO_CLOCK_PULL_FRACTION` is the third and survived untouched, because a fraction of the time that passed is
 already relative to nothing the device chooses.
+
+## The Verdict Read The Peak And Named The Wrong Device
+
+Two faults in one run log, both of them in the one screen whose whole job is saying what the input did. The player's run of
+2026-12-02 through his Focusrite: **88 % (952 of 1084)**, 321 notes heard as themselves, misses spread evenly at 8-19 % per thirty
+seconds. And `level_verdict room  Input was hearing the room, not the guitar -- wrong device? Pick your interface with D`.
+
+**A loud room with a real instrument in front of the microphone is not that fault, and the rule's own docstring said so** -- it had
+already been corrected once, from the gate ceiling to the DISTANCE between the room and the playing. What it then borrowed is
+`QUIET_MARGIN_DB`, which says how far the loudest playing must clear the GATE. Every case on record:
+
+| distance, playing - room | run | |
+|---|---|---|
+| **0.1 dB** | a laptop microphone array, 24 of its 25 strikes with no pitch | the fault the rule exists for |
+| **10.2 dB** | **this run, 88 % scored** | **wrongly convicted** |
+| 37.8 dB | the same guitar through the Focusrite the day before | fine |
+| 40.2 dB | the built-in microphone: quiet, but hearing the instrument | fine |
+| 50-66 dB | the four reference takes the automatic gate was fitted against | fine |
+
+So the window is **0.1 to 10.2 dB** and the borrowed 12 sits outside it, on the wrong side. `ROOM_SEPARATION_DB` is 5.0, the middle
+of what was measured rather than a knife edge -- and the low end of that window is real because **a distorted amp's own hiss IS a
+-38 dB room**: his floor measured -38.4 with the song stopped, which is the hum of the rig and not a room, and only the distance can
+tell the two apart. The most expensive wrong answer this screen can give is to send a player after their interface when the
+interface is right.
+
+**And the quiet rule was asked of the wrong statistic.** The table behind `QUIET_PEAK_DB` was made by attenuating a take in steps,
+so its axis is the LOUDEST hop -- and the loudest hop alone passed a run that was useless:
+
+| | the run before | what it produced |
+|---|---|---|
+| `level_loudest_db` | **-35.8** (above the -40 knee) | |
+| `level_median_playing_db` | **-42.8** (past the collapse) | |
+| verdict | **`fine`** | 102 of 135 strikes with no pitch (**76 %**), `chord_of_1` **13 %** against 75 % |
+
+Asked of the MEDIAN the same bound is **strictly more sensitive**, because the median can only be at or below the loudest hop -- so
+this subsumes the old rule rather than replacing its reasoning, and **no new number is fitted**. The control is that it changes
+exactly one verdict over every run on record: the healthy medians run -7.6 to -29.7 dB, ten decibels clear of the knee. Clipping
+stays a question about the peak, because that is what clips.
+
+- **Both rules had TWO readers and only one would have been fixed.** `level.py`'s own docstring says *"the log and the completion
+  screen read the same ones; two readers of this arithmetic is how the screen and the log come to disagree"* -- and `_level_advice`,
+  the live HUD, carried its own copy of both. `hears_the_room` and `too_quiet` are functions in `level` now, asked by the HUD of the
+  last few seconds and by the log of the whole run. Sixteenth instance.
+- **The live quiet rule falls back to the peak until there is a median**, which is the older and less sensitive reading of the same
+  bound -- so the first seconds of a run are no more trigger-happy than they were.
+- **The run log printed a slack it had not used.** `audio_clock_pulled_ms 26 worst error 59 ms (slack 25)` on a device whose pull
+  slack is **29**, and the `input_delivery` line two rows above it said so correctly. The constant was shipped into that line the day
+  the slacks became device-relative, in the same commit as the chapter warning about exactly this. Same fault as `describe()`
+  claiming `BUFFER` for a mixer it had not opened: **a log may name what decided and may never name a constant that did not.**
+- **The control that caught my own mistake was the control.** `test_a_healthy_run_is_untouched` first asserted `verdict == "fine"`
+  over five real runs, and the -3.8 dB one reads `loud` -- correctly, and it did before this. A control for a change to one rule
+  belongs on that rule, not on the whole verdict.

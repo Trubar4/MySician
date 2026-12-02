@@ -106,6 +106,139 @@ class TestTheVerdictOnARun:
         assert "while playing" in numbers
 
 
+class TestARoomIsOnlyARoomWhenThePlayingDoesNotStandOutOfIt:
+    """`level_verdict room` on a healthy Focusrite, 2026-12-02.
+
+    The run scored 88 % with 321 notes heard as themselves and was told
+    *"wrong device? Pick your interface with D"*. It fired because the rule
+    borrowed `QUIET_MARGIN_DB` -- 12 dB -- which says how far the loudest
+    playing must clear the GATE, and this run's playing stands 10.2 dB out
+    of its room. The amp's own hiss IS a -38 dB room.
+    """
+
+    def test_the_players_own_focusrite_is_not_a_room_microphone(self):
+        """Room -38.4 against a playing median of -28.2: 10.2 dB."""
+        report = level.measure([-13.9, -28.2, -28.2, -38.4], -38.4,
+                               -50.0, True)
+        assert report.median_playing == pytest.approx(-28.2)
+        assert not report.hears_the_room
+        assert report.verdict != "room"
+
+    def test_the_laptop_microphone_array_still_is_one(self):
+        """The case the rule exists for: 0.1 dB, and 24 of 25 strikes with
+        no pitch at all. The control -- without it this class would pass on
+        a rule that never fires."""
+        report = level.measure([-9.2, -37.2, -37.3], -37.3, -50.0, True)
+        assert report.hears_the_room
+        assert report.verdict == "room"
+
+    def test_the_threshold_sits_inside_the_measured_window(self):
+        """0.1 dB is the only convicted case and 10.2 dB the closest
+        acquitted one, so the constant has to be strictly between them --
+        asserted rather than written down twice."""
+        assert 0.1 < level.ROOM_SEPARATION_DB < 10.2
+
+    def test_the_live_advice_and_the_run_report_agree(self):
+        """One implementation. The HUD line asks it of the last few seconds
+        and the log of the whole run, and for one cycle they were two copies
+        -- which is how this rule was found from one of its two homes
+        already."""
+        pygame.init()
+        pygame.display.set_mode((320, 240))
+        screen = PlayingScreen(_make_timeline(), config=Config(),
+                               song_key="t")
+        screen._playing = True
+        screen._signal_peak_db = -13.9
+        screen._signal_floor_db = -38.4
+        screen._room_samples = [-38.4] * level.ROOM_SAMPLES
+        screen._level_samples = [-13.9, -28.2, -28.2, -38.4] * level.ROOM_SAMPLES
+        assert "hearing the room" not in screen._level_advice()
+        # And the case it must still catch, through the same screen.
+        screen._signal_peak_db = -9.2
+        screen._room_samples = [-37.3] * level.ROOM_SAMPLES
+        screen._level_samples = [-9.2, -37.2, -37.3] * level.ROOM_SAMPLES
+        assert "hearing the room" in screen._level_advice()
+
+
+class TestTheQuietRuleReadsThePlayingAndNotThePeak:
+    """`level_verdict fine` on a run that produced 76 % pitchless strikes.
+
+    The built-in microphone read a loudest hop of -35.8 dB -- above the knee
+    -- with a playing median of -42.8, which is past the collapse. 102 of
+    135 strikes carried no pitch and `chord_of_1` read 13 % against 75 % on
+    the same guitar through the interface. The bound is the same measured
+    one; it was simply asked of the wrong statistic.
+    """
+
+    def test_a_peak_above_the_knee_no_longer_passes_a_median_below_it(self):
+        report = level.measure([-35.8, -42.8, -42.8, -83.0], -83.0,
+                               -77.0, True)
+        assert report.loudest > level.QUIET_PEAK_DB
+        assert report.median_playing < level.QUIET_PEAK_DB
+        assert report.verdict == "quiet"
+        assert "turn the interface up" in report.headline()
+
+    def test_a_healthy_run_is_untouched(self):
+        """The control, and the reason this is safe: every run on record
+        keeps its verdict except the one that was wrong. The healthy medians
+        run -7.6 to -29.7 dB, which is 10 dB clear of the knee.
+
+        On the quiet rule, not on the whole verdict: the -3.8 dB run is the
+        one the gate was ratcheted on and it reads `loud`, as it did before
+        this -- which the first version of this test got wrong.
+        """
+        for loudest, playing in ((-13.9, -28.2), (-15.5, -29.7),
+                                 (-10.2, -23.1), (-3.8, -18.4),
+                                 (-2.6, -7.6)):
+            report = level.measure([loudest, playing, playing, -74.0],
+                                   -74.0, -60.0, True)
+            assert not level.too_quiet(report.median_playing), (loudest,
+                                                                playing)
+            assert report.verdict != "quiet", (loudest, playing)
+
+    def test_it_can_only_ever_be_more_sensitive(self):
+        """The median cannot exceed the loudest hop, so the new reading
+        subsumes the old one rather than trading one blind spot for
+        another."""
+        report = level.measure([-50.0, -60.0, -90.0], -90.0, -20.0, False)
+        assert report.median_playing <= report.loudest
+        assert report.verdict == "quiet"
+
+    def test_clipping_is_still_a_question_about_the_peak(self):
+        """What clips is the peak. A loud run with a modest median must not
+        be read as quiet."""
+        report = level.measure([-4.0, -41.0, -60.0], -60.0, -50.0, True)
+        assert report.verdict == "loud"
+
+    def test_the_live_advice_agrees(self):
+        pygame.init()
+        pygame.display.set_mode((320, 240))
+        screen = PlayingScreen(_make_timeline(), config=Config(),
+                               song_key="t")
+        screen._playing = True
+        screen._signal_peak_db = -35.8
+        screen._signal_floor_db = -83.0
+        screen._room_samples = [-83.0] * level.ROOM_SAMPLES
+        screen._level_samples = [-35.8, -42.8, -42.8] * level.ROOM_SAMPLES
+        assert "too quiet" in screen._level_advice()
+
+    def test_and_before_there_is_a_median_the_peak_still_answers(self):
+        """With too few hops heard `_playing_median_db` is None, and the peak
+        is the older, less sensitive reading of the same bound -- so the
+        first seconds of a run are no more trigger-happy than they were."""
+        pygame.init()
+        pygame.display.set_mode((320, 240))
+        screen = PlayingScreen(_make_timeline(), config=Config(),
+                               song_key="t")
+        screen._playing = True
+        screen._signal_peak_db = -13.9
+        screen._signal_floor_db = -38.4
+        screen._level_samples = []
+        assert "too quiet" not in screen._level_advice()
+        screen._signal_peak_db = -50.0
+        assert "too quiet" in screen._level_advice()
+
+
 class TestTheCompletionScreenSaysIt:
     """The screen the question is asked on."""
 

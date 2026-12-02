@@ -36,10 +36,10 @@ MAX_LOGGED_ANCHORS = 20
 def write(fh, screen) -> None:
     """The body of the run log. Split out so a test can read it back."""
     # Imported here and not at the top: `scrolling` imports this module, so
-    # the cycle can only be closed at call time. Two names that the playing
-    # screen owns -- the tracking loop's dead band, printed as context, and
-    # the engraver probe, which `tools/doctor.py` also imports from there.
-    from pickhero.ui.scrolling import AUDIO_CLOCK_SLACK_MS, _engraver_state
+    # the cycle can only be closed at call time. One name the playing screen
+    # owns: the engraver probe, which `tools/doctor.py` also imports from
+    # there.
+    from pickhero.ui.scrolling import _engraver_state
     matcher = screen._matcher
     stats = matcher.get_statistics()
     capture = screen._audio_capture
@@ -134,9 +134,14 @@ def write(fh, screen) -> None:
                  f" over {screen._audio_clock_song_ms / 1000:.0f} s"
                  f" measured, {screen._audio_clock_gaps} frame(s) skipped"
                  f" as gaps)\n")
+    # The slack the WORST ERROR was really compared against, which is the
+    # effective one and not the constant: on a device that hands over 14.7 ms
+    # at once the pull slack is 29 ms, and this line printed 25 -- two readers
+    # of one answer, disagreeing with the `input_delivery` line two above it.
+    # A number is only readable beside the threshold that decided about it.
     fh.write(f"audio_clock_pulled_ms\t{screen._audio_clock_pulled_ms:.0f}\t"
              f"worst error {screen._audio_clock_worst_ms:.0f} ms"
-             f" (slack {AUDIO_CLOCK_SLACK_MS:.0f})\n")
+             f" (slack {screen._audio_clock_slacks()[1]:.0f})\n")
     fh.write(f"sample_rate\t{getattr(capture, '_sample_rate', ac.sample_rate)}\n")
     describe = getattr(capture, "describe_device", None)
     fh.write(f"input_device\t{describe() if describe else '(unknown)'}\n")

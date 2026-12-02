@@ -49,6 +49,25 @@ CLIPPING_DB = -8.0
 # why "few strikes" is the wrong thing to look for, and why the completion
 # screen counts strikes heard next to notes landed.
 QUIET_PEAK_DB = -40.0
+# How far the playing has to stand out of the room before the input is hearing
+# the room rather than the guitar. ITS OWN constant, fitted for this question:
+# for one cycle it borrowed QUIET_MARGIN_DB, which says how far the loudest
+# playing must clear the GATE, and 12 dB convicted a healthy Focusrite. The
+# player's run of 2026-12-02 read a room of -38.4 dB against a playing median
+# of -28.2 -- 10.2 dB -- while scoring 88 % with 321 notes heard as
+# themselves, and was told to go and check its device. Every case on record:
+#
+#    0.1 dB   a laptop microphone array, 24 of its 25 strikes with no pitch
+#   10.2 dB   that run, 88 % scored
+#   37.8 dB   the same guitar through the Focusrite the day before
+#   40.2 dB   the built-in microphone: quiet, but hearing the instrument
+#   50-66 dB  the four reference takes the automatic gate was fitted against
+#
+# So the window is 0.1 to 10.2 dB and this sits in the middle of it rather
+# than on a knife edge. What makes the low end real is that a distorted amp's
+# own hiss IS a -38 dB room: a loud room with an instrument in front of the
+# microphone is not this fault, and only the DISTANCE can tell the two apart.
+ROOM_SEPARATION_DB = 5.0
 # How far the loudest playing must clear the gate before the gate itself is
 # the thing eating the notes. A strike decays fast, so most of a note sits
 # well below its own peak.
@@ -159,6 +178,48 @@ def suggested_gate_db(peak: float, floor: float) -> float:
     return max(MIN_GATE_DB, min(MAX_GATE_DB, target))
 
 
+def hears_the_room(playing: float, room: float) -> bool:
+    """Did the input sound the same whether the guitar was played or not?
+
+    The quantity is the DISTANCE between the room and the playing, never the
+    room's own level: an earlier version used the gate ceiling as a proxy and
+    convicted a healthy Focusrite. See `ROOM_SEPARATION_DB` for every case
+    measured and for why the window is as wide as it is.
+
+    A function rather than a method because there are two readers and they
+    must not grade one run differently: the live HUD advice asks it of the
+    last few seconds, the run log and the completion screen of the whole run.
+    `gate_band` is shared for the same reason, and this rule was found in one
+    of its two homes once already.
+    """
+    return playing - room < ROOM_SEPARATION_DB
+
+
+def too_quiet(playing: float) -> bool:
+    """Is more than half the playing under the knee where the pitch rots?
+
+    The table behind `QUIET_PEAK_DB` was measured by attenuating a take in
+    steps, so its axis is the LOUDEST hop -- and asked of the loudest hop
+    alone it passed a run that produced 76 % pitchless strikes: the player's
+    built-in microphone read a loudest of -35.8 dB, comfortably above the
+    knee, with a playing median of -42.8 dB, which is past the collapse. The
+    verdict read `fine` and the run scored 13 % of its single notes.
+
+    Asked of the MEDIAN the same bound is strictly more sensitive, since the
+    median can only be at or below the loudest hop -- so this subsumes the
+    old rule rather than replacing its reasoning, and no new number is
+    fitted. The control is that it changes exactly one verdict on every run
+    on record: the medians of the healthy ones run -7.6 to -29.7 dB.
+
+    What it could cost is a take so dynamic that its playing median sits 40
+    dB under its peak. `median_playing` is already taken over the hops within
+    PLAYING_WINDOW_DB of the loudest, so the gaps between notes are out of
+    it, and measured across the runs to hand that distance is 5 to 15 dB --
+    far from the 26 it would take to fire on a healthy signal.
+    """
+    return playing < QUIET_PEAK_DB
+
+
 @dataclass(frozen=True)
 class Report:
     """What the microphone heard over one run, and the verdict on it."""
@@ -186,15 +247,9 @@ class Report:
 
     @property
     def hears_the_room(self) -> bool:
-        """The input sounded the same whether the guitar was played or not.
-
-        The quantity is the DISTANCE between the room and the playing, not
-        the room's own level: a loud room with a real instrument in front of
-        the microphone is not this fault, and an earlier version of this rule
-        used the gate ceiling as a proxy and convicted a healthy Focusrite.
-        """
+        """The input sounded the same whether the guitar was played or not."""
         return (self.room is not None
-                and self.median_playing - self.room < QUIET_MARGIN_DB)
+                and hears_the_room(self.median_playing, self.room))
 
     @property
     def verdict(self) -> str:
@@ -208,7 +263,10 @@ class Report:
             return "room"
         if self.loudest >= CLIPPING_DB:
             return "loud"
-        if self.loudest < QUIET_PEAK_DB:
+        # The MEDIAN of the playing, not the loudest hop -- see `too_quiet`.
+        # Clipping stays a question about the peak, because that is what
+        # clips.
+        if too_quiet(self.median_playing):
             return "quiet"
         suggested = self.suggested
         if suggested is not None and self.gate > suggested + GATE_STEP_DB:
