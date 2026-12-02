@@ -10914,3 +10914,35 @@ stays a question about the peak, because that is what clips.
 - **The control that caught my own mistake was the control.** `test_a_healthy_run_is_untouched` first asserted `verdict == "fine"`
   over five real runs, and the -3.8 dB one reads `loud` -- correctly, and it did before this. A control for a change to one rule
   belongs on that rule, not on the whole verdict.
+
+## A Hundred And Fifty Section Rates On One Line
+
+The sync panel printed one figure per gap between stored points. That was right when a song's whole sync was two or three hand-set
+points, and a measured map stores **149 points on Born To Be My Baby, 127 on Californication, 71 on Reckless** -- so 148 figures on the
+worst of the three. At about nine characters a figure that is a line roughly 1300 characters wide, and **a line drawn wider than the
+screen is centred, so BOTH ends go**: the first section and the last, which are the two a reader wants. The footer, the sync panel and
+the completion overlay have each been fixed for exactly that once already.
+
+- **Past `MAX_SECTIONS_SHOWN` (8) it gives the RANGE instead**, which is what a reader can act on at that count: a song whose sections
+  run -0.5 % to +0.5 % is a band breathing, and one with a `+11.11 %` in it has a point in the wrong place -- `MAX_RATE` exactly, which
+  is how Godsmack's staircase and Reckless's bar 0 were both read off a log.
+- **Eight is where a line still fits and is not fitted beyond that.** Anything from a handful to a dozen would do; what matters is that
+  the two ends survive, which a centred overflow does not allow at any count.
+
+**And it sorts the figures, which costs the one thing the small case is for and is NOT fixed.** `sorted()` is there to take the first and
+last for the range, and it is applied to the listed case as well -- so the Nth figure is no longer the Nth gap, and a reader who finds a
+`+11 %` in it cannot say WHERE. The run log's own `mp3_sync_sections` line is still chronological, so the two readers of one answer now
+disagree about the order: the log is the one that was ever read positionally (*"`+11.11 %` appears four times in that log"* is a diagnosis
+in this file), so nothing on record is wrong because of it. Sorting only for the range is one line, and it is named here rather than left
+to be rediscovered.
+
+## Somebody's Playing Does Not Belong In A Repository
+
+`*.runs.json` was the one belonging beside a tab that git would have taken -- the bar map and the sidecar were already ignored, and the
+runs were not. It is **one character per note of somebody's playing**, and the player asked for his songs to move between machines
+*"ohne History"*: a repository is the one place that is not a machine.
+
+The committed exception next to it is the pair of generated power-chord tabs, with the reason written beside them in `.gitignore`: a
+diagnostic tab the tool must reproduce byte for byte is a fixture, where fourteen bars of a real transcription are somebody's music. Both
+rules are in that file rather than in anybody's memory, because the first time anything in `songs/` is staged is the moment it is too
+late to remember.
