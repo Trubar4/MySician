@@ -19,6 +19,8 @@ from pickhero.progress import ProgressTracker
 # property of the reader, and the downloader needs the same answer.
 from pickhero.tabs.loader import GP_EXTENSIONS
 from pickhero.tabs.song_index import SongIndex
+from pickhero.tags.tag_manager import TagManager
+from pickhero.tags.tag_index import TagIndex
 from pickhero.ui import chips
 from pickhero.ui import clickable
 from pickhero.ui.colors import cycle_theme, get_theme
@@ -153,6 +155,8 @@ class MenuScreen:
         #: The tuning chips, as the last frame placed them. What a
         #: click is tested against -- the drawing and the mouse read
         #: the same list, so they cannot disagree about where one is.
+        self._tag_chips: list[chips.Chip] = []
+        #: The tuning chips, same contract.
         self._tuning_chips: list[chips.Chip] = []
         #: The sort chips, same contract.
         self._sort_chips: list[chips.Chip] = []
@@ -170,6 +174,26 @@ class MenuScreen:
         self._scroll_offset = 0
         self._last_click_time = 0
         self._device_name = self._resolve_device_name()
+        # Tag management system
+        self._tag_index = TagIndex()
+        self._tag_manager = TagManager(self._tag_index)
+        self._tag_chips: list[chips.Chip] = []
+        self._show_tag_panel = True
+        self._show_tag_management_modal = False
+        self._tag_label_rect: pygame.Rect | None = None
+        # Modal state
+        self._tag_modal_input = ""
+        self._tag_modal_input_active = False
+        self._modal_plus_rect: pygame.Rect | None = None
+        self._modal_input_rect: pygame.Rect | None = None
+        self._modal_ok_rect: pygame.Rect | None = None
+        self._modal_delete_rects: dict[str, pygame.Rect] = {}
+        self._modal_rename_rects: dict[str, pygame.Rect] = {}
+        # Rename modal state
+        self._show_rename_modal = False
+        self._rename_old_name = ""
+        self._rename_input = ""
+        self._rename_input_active = False
         self.scan_files()
 
     def refresh_today(self) -> None:
@@ -276,14 +300,23 @@ class MenuScreen:
         return True
 
     def _apply_filter(self) -> None:
-        """Filter _files by search text and tuning, sort, reset selection."""
+        """Filter _files by tag, search text and tuning, sort, reset selection."""
+        # First, filter by tag
+        if self._tag_manager.current_tag is None:
+            # "Alles" - show all songs
+            self._filtered_files = list(self._files)
+        else:
+            # Show only songs in current tag
+            self._filtered_files = self._tag_manager.get_visible_songs(self._files)
+        
+        # Then apply search filter
         if self._search_text:
             query = self._search_text.lower()
             self._filtered_files = [
-                p for p in self._files if query in p.stem.lower()
+                p for p in self._filtered_files if query in p.stem.lower()
             ]
-        else:
-            self._filtered_files = list(self._files)
+        
+        # Then apply other filters
         if self._favourites_only and self._config is not None:
             self._filtered_files = [
                 p for p in self._filtered_files
@@ -362,7 +395,51 @@ class MenuScreen:
             self._config.sort_mode = self._sort_mode
             self._config.save()
 
-    # -- the scrollbar ----------------------------------------------------
+    # -- tag management -------------------------------------------------------
+
+    def _switch_to_tag(self, tag_name: str | None) -> None:
+        """Switch to a different tag. None = show all songs."""
+        self._tag_manager.switch_to_tag(tag_name)
+        self._apply_filter()
+        self._selected = 0
+        self._scroll_offset = 0
+
+    def _next_tag(self) -> None:
+        """Move to the next tag in the list."""
+        all_tags = self._tag_manager.get_all_tags_display()
+        current_idx = all_tags.index(self._tag_manager.current_tag or "Alles")
+        next_idx = (current_idx + 1) % len(all_tags)
+        next_tag = all_tags[next_idx]
+        self._switch_to_tag(None if next_tag == "Alles" else next_tag)
+
+    def _prev_tag(self) -> None:
+        """Move to the previous tag in the list."""
+        all_tags = self._tag_manager.get_all_tags_display()
+        current_idx = all_tags.index(self._tag_manager.current_tag or "Alles")
+        prev_idx = (current_idx - 1) % len(all_tags)
+        prev_tag = all_tags[prev_idx]
+        self._switch_to_tag(None if prev_tag == "Alles" else prev_tag)
+
+    def _add_song_to_current_tag(self) -> None:
+        """Add selected song to the current tag."""
+        if (self._tag_manager.current_tag is None or 
+            self._selected >= len(self._display_files)):
+            return
+        song_path = self._display_files[self._selected]
+        self._tag_manager.add_song_to_tag(song_path, self._tag_manager.current_tag)
+        self._tag_manager.save()
+
+    def _remove_song_from_current_tag(self) -> None:
+        """Remove selected song from the current tag."""
+        if (self._tag_manager.current_tag is None or
+            self._selected >= len(self._display_files)):
+            return
+        song_path = self._display_files[self._selected]
+        self._tag_manager.remove_song_from_tag(song_path, self._tag_manager.current_tag)
+        self._tag_manager.save()
+        self._apply_filter()
+
+    # -- the scrollbar -------------------------------------------------------
 
     def _scroll_press(self, pos) -> bool:
         """A click on the bar: grab the thumb, or jump a screenful.
@@ -1124,6 +1201,55 @@ class MenuScreen:
                 # different song than the one that was named.
                 self._delete_armed = None
                 self._delete_key_down = False
+            
+            # Handle tag modal events
+            if self._show_tag_management_modal:
+                if event.key == pygame.K_ESCAPE:
+                    self._show_tag_management_modal = False
+                    return None
+                elif event.key == pygame.K_RETURN:
+                    if self._tag_modal_input_active:
+                        # Create new tag
+                        new_tag = self._tag_modal_input.strip().lower()
+                        if new_tag and new_tag not in [t.lower() for t in self._tag_index.get_all_tags()]:
+                            self._tag_index.create_tag(new_tag)
+                            self._tag_index.save()
+                        self._tag_modal_input = ""
+                        self._tag_modal_input_active = False
+                    else:
+                        self._show_tag_management_modal = False
+                    return None
+                elif event.key == pygame.K_BACKSPACE:
+                    if self._tag_modal_input_active:
+                        self._tag_modal_input = self._tag_modal_input[:-1]
+                    return None
+                elif event.unicode.isprintable():
+                    if self._tag_modal_input_active:
+                        self._tag_modal_input += event.unicode
+                    return None
+                return None
+            
+            # Handle rename modal events
+            if self._show_rename_modal:
+                if event.key == pygame.K_ESCAPE:
+                    self._show_rename_modal = False
+                    return None
+                elif event.key == pygame.K_RETURN:
+                    new_name = self._rename_input.strip().lower()
+                    all_tags = [t for t in self._tag_index.get_all_tags() if t != self._rename_old_name]
+                    if new_name and new_name not in [t.lower() for t in all_tags]:
+                        self._tag_index.rename_tag(self._rename_old_name, new_name)
+                        self._tag_index.save()
+                    self._show_rename_modal = False
+                    return None
+                elif event.key == pygame.K_BACKSPACE:
+                    self._rename_input = self._rename_input[:-1]
+                    return None
+                elif event.unicode.isprintable():
+                    self._rename_input += event.unicode
+                    return None
+                return None
+            
             if event.key == pygame.K_ESCAPE:
                 # A filter left standing with the box let go is still a
                 # filter, and ESC is what everybody presses to drop it. It
@@ -1302,7 +1428,16 @@ class MenuScreen:
                     self._cycle_sort()
                 return None
 
+            # Tag navigation: Shift+Left/Right to move between tags
+            if event.key == pygame.K_LEFT and shift_held(event) and not self._search_active:
+                self._prev_tag()
+                return None
+            if event.key == pygame.K_RIGHT and shift_held(event) and not self._search_active:
+                self._next_tag()
+                return None
+
             # T key: toggle theme (only when not searching)
+            # Note: 't' alone doesn't do tags anymore - use Ctrl+T in future for new tags
             if event.key == pygame.K_t and not self._search_active:
                 name = cycle_theme()
                 if self._config:
@@ -1356,9 +1491,56 @@ class MenuScreen:
             # name (*"Rausklicken entweder per Maus oder mit Pfeiltasten"*).
             if self._search_box is not None:
                 self._search_active = self._search_box.collidepoint(event.pos)
+            
+            # Click on "Tags" text to open tag management
+            if self._tag_label_rect and self._tag_label_rect.collidepoint(event.pos):
+                self._show_tag_management_modal = True
+                return None
+            
+            # Handle clicks inside the tag modal
+            if self._show_tag_management_modal:
+                # Click + button
+                if self._modal_plus_rect and self._modal_plus_rect.collidepoint(event.pos):
+                    self._tag_modal_input_active = True
+                    self._tag_modal_input = ""
+                    return None
+                
+                # Click input field
+                if self._modal_input_rect and self._modal_input_rect.collidepoint(event.pos):
+                    self._tag_modal_input_active = True
+                    return None
+                
+                # Click OK button
+                if self._modal_ok_rect and self._modal_ok_rect.collidepoint(event.pos):
+                    self._show_tag_management_modal = False
+                    return None
+                
+                # Click delete buttons
+                for tag_name, rect in self._modal_delete_rects.items():
+                    if rect.collidepoint(event.pos):
+                        self._tag_index.delete_tag(tag_name)
+                        self._tag_index.save()
+                        return None
+                
+                # Click rename buttons
+                for tag_name, rect in self._modal_rename_rects.items():
+                    if rect.collidepoint(event.pos):
+                        self._show_rename_modal = True
+                        self._rename_old_name = tag_name
+                        self._rename_input = tag_name
+                        return None
+                
+                # Clicking outside modal elements turns off input
+                self._tag_modal_input_active = False
+                return None
+            
             # A chip before a row: the strip sits above the list, so nothing
-            # can be both, but the tuning is what this click is ABOUT and a
-            # miss must not move the cursor as a side effect.
+            # can be both, but handle tag chips, sort, and tuning chips
+            for chip in self._tag_chips:
+                if chip.hit(event.pos):
+                    tag_name = None if chip.label == "Alles" else chip.value
+                    self._switch_to_tag(tag_name)
+                    return None
             for chip in self._sort_chips:
                 if chip.hit(event.pos):
                     self._set_sort_mode(chip.value)
@@ -1512,6 +1694,36 @@ class MenuScreen:
         mouse = pygame.mouse.get_pos()
         chips_top = box.bottom + 8
 
+        # Tag selection chips
+        if self._show_tag_panel:
+            all_tags = self._tag_manager.get_all_tags_display()
+            if all_tags:
+                tag_lead = hint_font.render("Tags", True, t.hud_text)
+                tag_lead_x = box.x
+                tag_lead_y = chips_top + (chips.CHIP_H - tag_lead.get_height()) // 2
+                surface.blit(tag_lead, (tag_lead_x, tag_lead_y))
+                
+                # Underline the "Tags" text to show it's clickable
+                self._tag_label_rect = pygame.Rect(tag_lead_x, tag_lead_y, tag_lead.get_width(), tag_lead.get_height())
+                mouse_on_tags = self._tag_label_rect.collidepoint(mouse) if mouse else False
+                if mouse_on_tags:
+                    # Draw underline when hovering
+                    pygame.draw.line(surface, t.hud_accent, 
+                                   (tag_lead_x, tag_lead_y + tag_lead.get_height()),
+                                   (tag_lead_x + tag_lead.get_width(), tag_lead_y + tag_lead.get_height()), 2)
+                
+                self._tag_chips = chips.lay_out(
+                    [(tag if tag != "Alles" else "", tag) for tag in all_tags],
+                    lambda text: hint_font.size(text)[0],
+                    left=tag_lead_x + tag_lead.get_width() + 10, top=chips_top,
+                    right=w - 24)
+                current_tag_name = self._tag_manager.current_tag or "Alles"
+                self._draw_chips(surface, self._tag_chips, hint_font, mouse,
+                                 lambda c: c.label == current_tag_name)
+                chips_top = chips_top + chips.height(
+                    self._tag_chips, chips_top) + chips.ROW_GAP
+
+        # Sort chips
         sort_lead = hint_font.render("Sort", True, t.hud_text)
         surface.blit(sort_lead,
                      (box.x, chips_top + (chips.CHIP_H
@@ -1724,6 +1936,9 @@ class MenuScreen:
             build_stamp(), True, t.lane_line)
         surface.blit(stamp, (w - stamp.get_width() - 8,
                              h - stamp.get_height() - 2))
+        
+        # Render tag dialogs
+        self._render_tag_dialogs(surface)
         # Store layout for hit testing
         self._list_top = list_top
         self._item_h = item_h
@@ -1818,3 +2033,144 @@ class MenuScreen:
         if 0 <= idx < len(self._display_files):
             return idx
         return None
+
+    def _render_tag_dialogs(self, surface: pygame.Surface) -> None:
+        """Render tag management modal as overlay."""
+        if not self._show_tag_management_modal and not self._show_rename_modal:
+            return
+        
+        if self._show_rename_modal:
+            self._render_rename_modal(surface)
+            return
+        
+        t = get_theme()
+        w, h = surface.get_size()
+        
+        # Dialog dimensions
+        dialog_w = min(500, int(w * 0.85))
+        dialog_h = min(600, int(h * 0.85))
+        dialog_x = (w - dialog_w) // 2
+        dialog_y = (h - dialog_h) // 2
+        
+        font_title = pygame.font.Font(None, 28)
+        font_item = pygame.font.Font(None, 20)
+        font_small = pygame.font.Font(None, 16)
+        
+        # Layout constants
+        list_start_y = dialog_y + 70
+        item_height = 35
+        input_y = dialog_y + dialog_h - 80
+        
+        # Draw overlay
+        overlay = pygame.Surface((w, h))
+        overlay.set_alpha(200)
+        overlay.fill((0, 0, 0))
+        surface.blit(overlay, (0, 0))
+        
+        # Draw dialog
+        pygame.draw.rect(surface, t.menu_bg, (dialog_x, dialog_y, dialog_w, dialog_h), border_radius=8)
+        pygame.draw.rect(surface, t.hud_text, (dialog_x, dialog_y, dialog_w, dialog_h), width=2, border_radius=8)
+        
+        # Title
+        title = font_title.render("Manage Tags", True, t.hud_text)
+        surface.blit(title, (dialog_x + 20, dialog_y + 20))
+        
+        # Get all tags sorted alphabetically
+        all_tags = sorted(self._tag_index.get_all_tags())
+        
+        # Store click rects for modal elements
+        self._modal_plus_rect = pygame.Rect(dialog_x + 20, input_y, 40, 30)
+        self._modal_input_rect = pygame.Rect(dialog_x + 70, input_y + 5, dialog_w - 100, 24)
+        self._modal_ok_rect = pygame.Rect(dialog_x + dialog_w - 50, dialog_y + dialog_h - 35, 50, 30)
+        self._modal_delete_rects = {}
+        self._modal_rename_rects = {}
+        
+        # Tags list
+        for i, tag_name in enumerate(all_tags[:10]):
+            y = list_start_y + i * item_height
+            
+            # Tag name
+            tag_text = font_item.render(tag_name, True, t.hud_text)
+            surface.blit(tag_text, (dialog_x + 20, y + 7))
+            
+            # Rename button
+            rename_x = dialog_x + dialog_w - 120
+            rename_rect = pygame.Rect(rename_x, y + 7, 60, 20)
+            self._modal_rename_rects[tag_name] = rename_rect
+            rename_surf = font_small.render("rename", True, t.hud_accent)
+            surface.blit(rename_surf, (rename_x, y + 8))
+            
+            # Delete button
+            del_x = dialog_x + dialog_w - 50
+            del_rect = pygame.Rect(del_x, y + 7, 30, 20)
+            self._modal_delete_rects[tag_name] = del_rect
+            del_surf = font_item.render("−", True, t.hud_text)
+            surface.blit(del_surf, (del_x, y + 5))
+        
+        # Input area
+        plus_rect = pygame.Rect(dialog_x + 20, input_y, 40, 30)
+        pygame.draw.rect(surface, t.menu_selected_bg, plus_rect, border_radius=4)
+        pygame.draw.rect(surface, t.hud_accent, plus_rect, width=2, border_radius=4)
+        plus_text = font_item.render("+", True, t.hud_accent)
+        surface.blit(plus_text, (plus_rect.x + 8, plus_rect.y + 2))
+        
+        # Input box
+        input_rect = pygame.Rect(dialog_x + 70, input_y + 5, dialog_w - 100, 24)
+        if self._tag_modal_input_active:
+            pygame.draw.rect(surface, t.menu_selected_bg, input_rect, border_radius=4)
+            pygame.draw.rect(surface, t.hud_accent, input_rect, width=2, border_radius=4)
+            input_text = font_small.render(self._tag_modal_input if self._tag_modal_input else "tag name...", True,
+                                          t.hud_accent if self._tag_modal_input else t.hud_text)
+            surface.blit(input_text, (input_rect.x + 4, input_rect.y + 4))
+        else:
+            pygame.draw.rect(surface, t.menu_bg, input_rect, border_radius=4)
+            pygame.draw.rect(surface, t.hud_text, input_rect, width=1, border_radius=4)
+        
+        # OK button
+        ok_text = font_item.render("OK", True, t.hud_text)
+        ok_y = dialog_y + dialog_h - 35
+        surface.blit(ok_text, (dialog_x + dialog_w - 50, ok_y))
+        
+        # Hint
+        hint = font_small.render("ESC to close", True, t.hud_text)
+        surface.blit(hint, (dialog_x + 20, ok_y))
+    
+    def _render_rename_modal(self, surface: pygame.Surface) -> None:
+        """Render rename tag modal."""
+        t = get_theme()
+        w, h = surface.get_size()
+        
+        dialog_w = 400
+        dialog_h = 150
+        dialog_x = (w - dialog_w) // 2
+        dialog_y = (h - dialog_h) // 2
+        
+        font_title = pygame.font.Font(None, 24)
+        font_input = pygame.font.Font(None, 18)
+        font_small = pygame.font.Font(None, 14)
+        
+        # Draw overlay
+        overlay = pygame.Surface((w, h))
+        overlay.set_alpha(200)
+        overlay.fill((0, 0, 0))
+        surface.blit(overlay, (0, 0))
+        
+        # Draw dialog
+        pygame.draw.rect(surface, t.menu_bg, (dialog_x, dialog_y, dialog_w, dialog_h), border_radius=8)
+        pygame.draw.rect(surface, t.hud_text, (dialog_x, dialog_y, dialog_w, dialog_h), width=2, border_radius=8)
+        
+        # Title
+        title = font_title.render("Rename Tag", True, t.hud_text)
+        surface.blit(title, (dialog_x + 20, dialog_y + 20))
+        
+        # Input
+        input_rect = pygame.Rect(dialog_x + 20, dialog_y + 60, dialog_w - 40, 32)
+        pygame.draw.rect(surface, t.menu_selected_bg, input_rect, border_radius=4)
+        pygame.draw.rect(surface, t.hud_accent, input_rect, width=2, border_radius=4)
+        input_text = font_input.render(self._rename_input, True, t.hud_text)
+        surface.blit(input_text, (input_rect.x + 8, input_rect.y + 6))
+        
+        # Hint
+        hint = font_small.render("ENTER to save, ESC to cancel", True, t.hud_text)
+        surface.blit(hint, (dialog_x + 20, dialog_y + 110))
+

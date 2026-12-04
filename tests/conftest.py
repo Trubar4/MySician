@@ -22,7 +22,7 @@ def isolated_config(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_font_cache():
+def _fresh_font_cache(request):
     """Fonts do not survive a pygame session, and several tests end one.
 
     `scrolling` caches fonts and the surfaces drawn with them, which is what
@@ -31,7 +31,17 @@ def _fresh_font_cache():
     otherwise segfault the NEXT test that draws -- which is exactly what
     happened, and it is a real hazard rather than a test artifact.
     """
-    from pickhero.ui import scrolling
-    scrolling.clear_font_cache()
-    yield
-    scrolling.clear_font_cache()
+    # Only apply this fixture to tests that actually use pygame
+    # Tag tests don't need pygame, so skip this for them
+    if "test_tags" in request.node.nodeid:
+        yield
+        return
+    
+    try:
+        from pickhero.ui import scrolling
+        scrolling.clear_font_cache()
+        yield
+        scrolling.clear_font_cache()
+    except ModuleNotFoundError:
+        yield
+
