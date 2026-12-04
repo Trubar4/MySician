@@ -197,7 +197,8 @@ class MenuScreen:
         # Song tagging state
         self._show_song_tagger_modal = False
         self._tagging_song_path: Path | None = None
-        self._tag_button_rects: dict[int, pygame.Rect] = {}  # row_index -> rect
+        self._tag_button_rects: dict[int, pygame.Rect] = {}  # Song list: row_index -> rect for #Tags button
+        self._modal_tag_button_rects: dict[int, tuple[str, pygame.Rect]] = {}  # Modal: index -> (tag_name, rect)
         self.scan_files()
 
     def refresh_today(self) -> None:
@@ -1546,7 +1547,7 @@ class MenuScreen:
             # Handle clicks inside song tagger modal
             if self._show_song_tagger_modal:
                 # Click tag items to toggle
-                for idx, (tag_name, rect) in self._tag_button_rects.items():
+                for idx, (tag_name, rect) in self._modal_tag_button_rects.items():
                     if rect.collidepoint(event.pos):
                         if idx == -1:
                             # OK button
@@ -2297,7 +2298,7 @@ class MenuScreen:
         current_tags = set(self._tag_index.get_tags_for_song(self._tagging_song_path))
         
         # Clear rect storage for tag buttons
-        self._tag_button_rects = {}
+        self._modal_tag_button_rects = {}
         
         # Tags list
         max_visible = (dialog_h - 150) // item_height
@@ -2307,7 +2308,7 @@ class MenuScreen:
             
             # Store rect for click handling
             tag_rect = pygame.Rect(dialog_x + 20, y, dialog_w - 40, item_height - 4)
-            self._tag_button_rects[i] = (tag_name, tag_rect)
+            self._modal_tag_button_rects[i] = (tag_name, tag_rect)
             
             # Background
             if is_selected:
@@ -2328,7 +2329,7 @@ class MenuScreen:
         surface.blit(ok_text, ok_text_rect)
         
         # Store OK rect
-        self._tag_button_rects[-1] = ("OK", ok_rect)
+        self._modal_tag_button_rects[-1] = ("OK", ok_rect)
         
         # Hint
         hint = font_small.render("Click tags to select/deselect", True, t.hud_text)
