@@ -60,16 +60,8 @@ def show_input_dialog(
         surface.blit(overlay, (0, 0))
         
         # Draw dialog box
-        pygame.draw.rect(surface, t.panel_bg, (dialog_x, dialog_y, dialog_w, dialog_h))
+        pygame.draw.rect(surface, t.menu_bg, (dialog_x, dialog_y, dialog_w, dialog_h))
         pygame.draw.rect(surface, t.hud_text, (dialog_x, dialog_y, dialog_w, dialog_h), 2)
-        
-        # Title
-        title_surf = font_title.render(title, True, t.hud_text)
-        surface.blit(title_surf, (dialog_x + 20, dialog_y + 20))
-        
-        # Prompt
-        prompt_surf = font_input.render(prompt, True, t.hud_text)
-        surface.blit(prompt_surf, (dialog_x + 20, dialog_y + 50))
         
         # Input box
         pygame.draw.rect(surface, t.menu_selected_bg, input_rect, border_radius=4)
@@ -150,16 +142,12 @@ def show_confirm_dialog(
         surface.blit(overlay, (0, 0))
         
         # Draw dialog box
-        pygame.draw.rect(surface, t.panel_bg, (dialog_x, dialog_y, dialog_w, dialog_h))
+        pygame.draw.rect(surface, t.menu_bg, (dialog_x, dialog_y, dialog_w, dialog_h))
         pygame.draw.rect(surface, t.hud_text, (dialog_x, dialog_y, dialog_w, dialog_h), 2)
         
         # Title
         title_surf = font_title.render(title, True, t.hud_text)
         surface.blit(title_surf, (dialog_x + 20, dialog_y + 20))
-        
-        # Message
-        msg_surf = font_msg.render(message, True, t.hud_text)
-        surface.blit(msg_surf, (dialog_x + 20, dialog_y + 60))
         
         # Buttons
         yes_color = t.hud_accent if yes_rect.collidepoint(mouse_pos) else t.hud_text
