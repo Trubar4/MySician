@@ -1556,7 +1556,6 @@ class MenuScreen:
                 # Click tag items to toggle
                 for idx, (tag_name, rect) in self._modal_tag_button_rects.items():
                     if rect.collidepoint(event.pos):
-                        print(f"✓ Clicked tag '{tag_name}' - toggling")
                         if idx == -1:
                             # OK button
                             self._show_song_tagger_modal = False
@@ -1565,13 +1564,11 @@ class MenuScreen:
                             # Toggle tag
                             current_tags = set(self._tag_index.get_tags_for_song(self._tagging_song_path))
                             if tag_name in current_tags:
-                                self._tag_index.remove_song_from_tag(self._tagging_song_path, tag_name)
+                                self._tag_index.remove_song_from_tag(tag_name, self._tagging_song_path)
                             else:
-                                self._tag_index.add_song_to_tag(self._tagging_song_path, tag_name)
+                                self._tag_index.add_song_to_tag(tag_name, self._tagging_song_path)
                             self._tag_index.save()
                         return None
-                # No rect matched the click
-                print(f"✗ Click at {event.pos} didn't hit any tag rects. Rects: {[(t, r.top, r.bottom) for _, (t, r) in self._modal_tag_button_rects.items()]}")
                 return None
             
             # A chip before a row: the strip sits above the list, so nothing

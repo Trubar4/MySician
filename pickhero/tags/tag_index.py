@@ -78,6 +78,18 @@ class TagIndex:
                 # Corrupt or missing file, start fresh
                 self._dirty = False
 
+    def _find_tag_key(self, name: str) -> Optional[str]:
+        """Find the actual tag key (case-insensitive). Returns None if not found.
+        
+        Tags are stored with their original casing, but lookups should be
+        case-insensitive. This finds the actual key for a given name.
+        """
+        name_lower = name.lower()
+        for tag_key in self._tags:
+            if tag_key.lower() == name_lower:
+                return tag_key
+        return None
+
     def save(self) -> None:
         """Save tags to disk."""
         path = index_file()
@@ -104,9 +116,14 @@ class TagIndex:
                 pass
 
     def create_tag(self, name: str) -> bool:
-        """Create a new tag. Returns False if it already exists."""
+        """Create a new tag. Returns False if it already exists (case-insensitive).
+        
+        Tags are stored with their original casing, but duplicate checking is
+        case-insensitive (so "Rock" and "rock" can't both exist).
+        """
         with self._lock:
-            if name in self._tags:
+            # Case-insensitive duplicate check
+            if self._find_tag_key(name) is not None:
                 return False
             
             import time
@@ -121,23 +138,27 @@ class TagIndex:
     def delete_tag(self, name: str) -> None:
         """Delete a tag and move its songs to untagged."""
         with self._lock:
-            if name in self._tags:
+            # Case-insensitive tag lookup
+            actual_tag_name = self._find_tag_key(name)
+            if actual_tag_name is not None:
                 # Move songs back to untagged
-                songs = self._tags[name].songs
+                songs = self._tags[actual_tag_name].songs
                 self._untagged.update(songs)
-                del self._tags[name]
+                del self._tags[actual_tag_name]
                 self._dirty = True
 
     def add_song_to_tag(self, tag_name: str, song_path: str) -> bool:
         """Add a song to a tag. Returns False if tag doesn't exist."""
         with self._lock:
-            if tag_name not in self._tags:
+            # Case-insensitive tag lookup
+            actual_tag_name = self._find_tag_key(tag_name)
+            if actual_tag_name is None:
                 return False
             
             # Normalize path
             song_path = str(Path(song_path))
             
-            tag = self._tags[tag_name]
+            tag = self._tags[actual_tag_name]
             if song_path not in tag.songs:
                 tag.songs.append(song_path)
                 # Remove from untagged if it was there
@@ -148,11 +169,13 @@ class TagIndex:
     def remove_song_from_tag(self, tag_name: str, song_path: str) -> bool:
         """Remove a song from a tag."""
         with self._lock:
-            if tag_name not in self._tags:
+            # Case-insensitive tag lookup
+            actual_tag_name = self._find_tag_key(tag_name)
+            if actual_tag_name is None:
                 return False
             
             song_path = str(Path(song_path))
-            tag = self._tags[tag_name]
+            tag = self._tags[actual_tag_name]
             
             if song_path in tag.songs:
                 tag.songs.remove(song_path)
@@ -171,21 +194,26 @@ class TagIndex:
     def get_tag_info(self, name: str) -> Optional[TagInfo]:
         """Get information about a specific tag."""
         with self._lock:
-            tag = self._tags.get(name)
-            if tag:
-                # Return a copy to avoid external modifications
-                return TagInfo(
-                    name=tag.name,
-                    created=tag.created,
-                    songs=tag.songs.copy()
-                )
-            return None
+            # Case-insensitive tag lookup
+            actual_name = self._find_tag_key(name)
+            if actual_name is None:
+                return None
+            
+            tag = self._tags[actual_name]
+            # Return a copy to avoid external modifications
+            return TagInfo(
+                name=tag.name,
+                created=tag.created,
+                songs=tag.songs.copy()
+            )
 
     def get_songs_in_tag(self, tag_name: str) -> list[str]:
         """Get all songs in a specific tag."""
         with self._lock:
-            if tag_name in self._tags:
-                return self._tags[tag_name].songs.copy()
+            # Case-insensitive tag lookup
+            actual_tag_name = self._find_tag_key(tag_name)
+            if actual_tag_name is not None:
+                return self._tags[actual_tag_name].songs.copy()
             return []
 
     def get_untagged_songs(self) -> list[str]:
@@ -222,12 +250,18 @@ class TagIndex:
             self._dirty = True
 
     def rename_tag(self, old_name: str, new_name: str) -> bool:
-        """Rename a tag. Returns False if the new name already exists."""
+        """Rename a tag. Returns False if the new name already exists (case-insensitive)."""
         with self._lock:
-            if old_name not in self._tags or new_name in self._tags:
+            # Case-insensitive lookup for old tag
+            actual_old_name = self._find_tag_key(old_name)
+            if actual_old_name is None:
                 return False
             
-            tag = self._tags.pop(old_name)
+            # Case-insensitive check for new name (can't have duplicate)
+            if self._find_tag_key(new_name) is not None:
+                return False
+            
+            tag = self._tags.pop(actual_old_name)
             tag.name = new_name
             self._tags[new_name] = tag
             self._dirty = True
