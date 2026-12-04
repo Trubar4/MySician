@@ -283,6 +283,11 @@ class MenuScreen:
         return self._search_active or self.is_renaming
 
     @property
+    def is_tag_modal_open(self) -> bool:
+        """True when a tag management or song tagger modal is open."""
+        return self._show_tag_management_modal or self._show_song_tagger_modal
+
+    @property
     def links(self) -> clickable.Links:
         """Where the footer's underlined keys landed, for the App to ask."""
         return self._links
@@ -1224,16 +1229,18 @@ class MenuScreen:
                         self._tagging_song_path = None
                     elif self._show_rename_modal:
                         # Confirm rename
-                        new_name = self._rename_input.strip().lower()
+                        new_name = self._rename_input.strip()
                         all_tags = [t for t in self._tag_index.get_all_tags() if t != self._rename_old_name]
-                        if new_name and new_name not in [t.lower() for t in all_tags]:
+                        # Case-insensitive duplicate check
+                        if new_name and new_name.lower() not in [t.lower() for t in all_tags]:
                             self._tag_index.rename_tag(self._rename_old_name, new_name)
                             self._tag_index.save()
                         self._show_rename_modal = False
                     elif self._tag_modal_input_active:
                         # Create new tag
-                        new_tag = self._tag_modal_input.strip().lower()
-                        if new_tag and new_tag not in [t.lower() for t in self._tag_index.get_all_tags()]:
+                        new_tag = self._tag_modal_input.strip()
+                        # Validate: case-insensitive duplicate check, trim whitespace
+                        if new_tag and new_tag.lower() not in [t.lower() for t in self._tag_index.get_all_tags()]:
                             self._tag_index.create_tag(new_tag)
                             self._tag_index.save()
                         self._tag_modal_input = ""
@@ -1249,7 +1256,7 @@ class MenuScreen:
                     elif self._tag_modal_input_active:
                         self._tag_modal_input = self._tag_modal_input[:-1]
                     return None
-                elif event.unicode.isprintable():
+                elif hasattr(event, 'unicode') and event.unicode and event.unicode.isprintable():
                     if self._show_song_tagger_modal:
                         pass  # No text input in song tagger
                     elif self._show_rename_modal:
@@ -1277,7 +1284,7 @@ class MenuScreen:
             # already has in their fingers.
             if not self._search_active and (
                     event.key == pygame.K_f
-                    or event.unicode == "/"
+                    or (hasattr(event, 'unicode') and event.unicode == "/")
                     or (event.key == pygame.K_f and ctrl_held(event))):
                 # It RESUMES rather than clears. Leaving the box to press U
                 # or M and coming back to narrow the filter further is the
@@ -1457,7 +1464,7 @@ class MenuScreen:
 
             # Printable character → append to search (only when search is active)
             if self._search_active:
-                ch = event.unicode
+                ch = getattr(event, 'unicode', '')
                 if ch and ch.isprintable() and ch not in ("\r", "\n", "\t"):
                     self._search_text += ch
                     self._apply_filter()
@@ -1549,6 +1556,7 @@ class MenuScreen:
                 # Click tag items to toggle
                 for idx, (tag_name, rect) in self._modal_tag_button_rects.items():
                     if rect.collidepoint(event.pos):
+                        print(f"✓ Clicked tag '{tag_name}' - toggling")
                         if idx == -1:
                             # OK button
                             self._show_song_tagger_modal = False
@@ -1562,6 +1570,8 @@ class MenuScreen:
                                 self._tag_index.add_song_to_tag(self._tagging_song_path, tag_name)
                             self._tag_index.save()
                         return None
+                # No rect matched the click
+                print(f"✗ Click at {event.pos} didn't hit any tag rects. Rects: {[(t, r.top, r.bottom) for _, (t, r) in self._modal_tag_button_rects.items()]}")
                 return None
             
             # A chip before a row: the strip sits above the list, so nothing
@@ -2334,4 +2344,5 @@ class MenuScreen:
         # Hint
         hint = font_small.render("Click tags to select/deselect", True, t.hud_text)
         surface.blit(hint, (dialog_x + 20, dialog_y + dialog_h - 60))
+
 

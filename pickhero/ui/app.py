@@ -554,7 +554,8 @@ class App:
         # `is_typing`, not `is_searching`: the rename editor is a text box
         # too, and while it was not part of this test, `o` in the middle of
         # a name opened the settings screen.
-        if event.type == pygame.KEYDOWN and not self._menu.is_typing:
+        # Also check `is_tag_modal_open` to block hotkeys when tag dialogs are shown.
+        if event.type == pygame.KEYDOWN and not self._menu.is_typing and not self._menu.is_tag_modal_open:
             if event.key == pygame.K_d:
                 self._open_device_menu("menu")
                 return
