@@ -114,7 +114,11 @@ class PitchDetector:
             return None
 
         # Detect pitch
-        freq = float(self._pitch(audio_buffer)[0])
+        # aubio releases have returned both a one-element vector and a scalar
+        # from ``pitch()``.  Accept either shape: this runs inside PortAudio's
+        # callback, where an indexing exception stops all pitch processing.
+        pitch_result = self._pitch(audio_buffer)
+        freq = float(np.asarray(pitch_result).reshape(-1)[0])
         confidence = float(self._pitch.get_confidence())
 
         # What the detector actually heard, before the calibration is allowed

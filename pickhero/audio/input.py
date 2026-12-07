@@ -6,6 +6,7 @@ Detected notes are pushed to a thread-safe queue for consumption by the main thr
 
 import queue
 import statistics
+import sys
 import time
 from dataclasses import dataclass
 
@@ -839,9 +840,18 @@ class AudioCapture:
         rule `output.describe()` already follows for the mixer.
         """
         self.latency_asked = latency
-        self.latency_used = latency
+        # CoreAudio can fail inside AUHAL's render callback when a Scarlett
+        # stream is forced to PortAudio's "low" latency. Those failures are
+        # logged by CoreAudio rather than raised by sounddevice, so the
+        # existing retry path cannot catch them. Use the known-working
+        # CoreAudio buffer on macOS; other backends still honor the setting.
+        effective_latency = (
+            "high" if sys.platform == "darwin" and latency == "low"
+            else latency
+        )
+        self.latency_used = effective_latency
         self.delivery_ms = block * 1000.0 / sample_rate
-        for attempt in (latency, None):
+        for attempt in (effective_latency, None):
             try:
                 stream = sd.InputStream(
                     device=device,
@@ -863,7 +873,9 @@ class AudioCapture:
                     pass
                 if attempt is None:
                     raise
-                self.latency_used = f"device default ({latency} was refused)"
+                self.latency_used = (
+                    f"device default ({effective_latency} was refused)"
+                )
                 continue
             self._stream = stream
             # What PortAudio really negotiated, which is the only honest

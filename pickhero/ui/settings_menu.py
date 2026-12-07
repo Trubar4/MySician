@@ -22,6 +22,7 @@ forget to press.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -212,7 +213,16 @@ class SettingsMenuScreen:
             # holding a guitar can judge; "low" and "high" are the two
             # answers the device really has.
             c.audio.input_latency = (
-                "high" if c.audio.input_latency == "low" else "low")
+                "high" if sys.platform == "darwin"
+                or c.audio.input_latency == "low" else "low")
+
+        def input_latency_label() -> str:
+            # Low latency on CoreAudio can fail from inside AUHAL's render
+            # callback, where PortAudio cannot report a recoverable error.
+            # AudioCapture therefore promotes it to high on macOS.
+            if sys.platform == "darwin":
+                return "high (CoreAudio)"
+            return str(c.audio.input_latency)
 
         def adjust_fret(step: int) -> None:
             c.max_fret = max(1, min(24, c.max_fret + step))
@@ -342,15 +352,19 @@ class SettingsMenuScreen:
                          "by hand.",
                     is_default=lambda: c.audio_latency_offset_ms == 0.0),
             Setting("inlatency", "Input buffer",
-                    lambda: str(c.audio.input_latency),
+                    input_latency_label,
                     adjust_input_latency,
                     note="How much audio the interface hands over at once. "
                          "Low is less delay between playing a note and the "
                          "app hearing it; high is safer on a slow machine — "
                          "if dropped_buffers ever climbs in the run log, "
-                         "this is the row. Takes effect at the next song.",
+                         "this is the row. Takes effect at the next song. "
+                         + ("macOS uses high because low latency can make "
+                            "CoreAudio stop delivering input."
+                            if sys.platform == "darwin" else ""),
                     is_default=lambda: (c.audio.input_latency
-                                        == default.audio.input_latency)),
+                                        == default.audio.input_latency
+                                        or sys.platform == "darwin")),
             Setting("fret", "Fret limit", lambda: f"up to fret {c.max_fret}",
                     adjust_fret,
                     note="Notes above this fret are dropped from the song. "
